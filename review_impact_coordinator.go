@@ -147,7 +147,11 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 		revision := s.impactDirty
 		s.impactLifecycle = "preparing"
 		s.impactMu.Unlock()
-		s.validateCanonicalNames(ctx)
+		namePhase := s.runCanonicalQueuePhase(ctx, revision)
+		if !namePhase.allowsSupplemental() {
+			s.settleCanonicalQueuePhase(revision, namePhase)
+			continue
+		}
 		for attempt := 0; attempt < 2; attempt++ {
 			// The canonical pass can itself expose new actionable cards.
 			if !s.finalCheckQueueClear(ctx, revision) {
