@@ -232,6 +232,9 @@ func (s *dispatcharrServer) finalCheckQueueClear(ctx context.Context, revision u
 	if evidence := s.cache.queueEvidence; evidence != nil && evidence.generation == generation {
 		response, ok = evidence.response, true
 	} else {
+		if !s.canCheckQueue(ctx, revision) {
+			return false
+		}
 		r := httptest.NewRequest(http.MethodGet, "/review?limit=1", nil).WithContext(ctx)
 		build, built := s.buildReviewMode(w, r, false, true)
 		response, ok = build.response, built
