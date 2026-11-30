@@ -26,17 +26,28 @@ func (s *Service) PublicationGeneration() uint64 {
 func (s *Service) ResetRecoveryMatchesSource(fingerprint string) bool {
 	s.store.mu.RLock()
 	defer s.store.mu.RUnlock()
-	return s.store.state.SourceFingerprint == fingerprint
+	return s.store.state.resetBackupMatchesSource(fingerprint)
+}
+
+func (state State) resetBackupMatchesSource(fingerprint string) bool {
+	return fingerprint != "" && state.Version == CurrentStateVersion &&
+		(state.SourceFingerprint == fingerprint || (state.CustomNameSourceFingerprint == fingerprint && len(state.CustomNames) > 0))
 }
 
 var resetBackupName = regexp.MustCompile(`^builder-reset-[a-f0-9]{64}\.json$`)
 
 // ResetBuilder changes only its own explicit choices. The full previous state
 // is recoverable; shared guide/TMDB/source/connection stores are never opened.
+func (s *Service) BuilderResetToken() string {
+	s.store.mu.RLock()
+	defer s.store.mu.RUnlock()
+	return stateToken(s.store.state)
+}
+
 func (s *Service) ResetBuilder(fingerprint, token, restore string, withdrawPublished bool) (string, error) {
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
-	if token != s.store.reviewTokenLocked() {
+	if token != stateToken(s.store.state) {
 		return "", ErrStaleReview
 	}
 	previous := s.store.state
@@ -49,9 +60,31 @@ func (s *Service) ResetBuilder(fingerprint, token, restore string, withdrawPubli
 		if err != nil {
 			return "", errors.New("builder backup unavailable")
 		}
-		next = State{}
-		if json.Unmarshal(data, &next) != nil || next.Version != CurrentStateVersion || next.SourceFingerprint != fingerprint {
+		var snapshot State
+		if json.Unmarshal(data, &snapshot) != nil || !snapshot.resetBackupMatchesSource(fingerprint) {
 			return "", errors.New("backup does not belong to this lineup")
+		}
+		if snapshot.SourceFingerprint == fingerprint {
+			next = snapshot
+			// Restoring review choices for A cannot restore or erase B names.
+			if previous.CustomNameSourceFingerprint != "" && previous.CustomNameSourceFingerprint != fingerprint && len(previous.CustomNames) > 0 {
+				if snapshot.CustomNameSourceFingerprint == fingerprint && len(snapshot.CustomNames) > 0 {
+					return "", errors.New("backup has channel names for this lineup but a different lineup currently owns saved names")
+				}
+				next.CustomNameState = previous.CustomNameState
+			} else if snapshot.CustomNameSourceFingerprint != fingerprint {
+				next.CustomNameState = CustomNameState{}
+			}
+		} else {
+			if previous.CustomNameSourceFingerprint != "" && previous.CustomNameSourceFingerprint != fingerprint && len(previous.CustomNames) > 0 {
+				return "", errors.New("a different lineup currently owns saved channel names")
+			}
+			// The snapshot owns only export names for this lineup. Restore
+			// those without importing unrelated builder or review decisions.
+			if previous.SourceFingerprint != fingerprint {
+				next = State{Version: CurrentStateVersion, PlacementCollisions: previous.PlacementCollisions}
+			}
+			next.CustomNameState = snapshot.CustomNameState
 		}
 		// Category results belong to their source. Shared TMDB lookup data
 		// is separate and never opened here.
@@ -71,6 +104,9 @@ func (s *Service) ResetBuilder(fingerprint, token, restore string, withdrawPubli
 			next.Workflow = WorkflowProgress{}
 		}
 		next.Channels = map[string]ChannelOverride{}
+		if previous.CustomNameSourceFingerprint == fingerprint {
+			next.CustomNameState = CustomNameState{}
+		}
 		next.MatchDecisions = map[string]MatchDecision{}
 		next.SupplementalDecisions = map[string]SupplementalDecision{}
 		next.Workflow.CustomizationSignature = ""
@@ -158,7 +194,7 @@ func (s *Service) LatestResetRecovery(fingerprint string) *ResetRecovery {
 			continue
 		}
 		var state State
-		if json.Unmarshal(data, &state) != nil || state.Version != CurrentStateVersion || state.SourceFingerprint != fingerprint {
+		if json.Unmarshal(data, &state) != nil || !state.resetBackupMatchesSource(fingerprint) {
 			continue
 		}
 		info, err := entry.Info()

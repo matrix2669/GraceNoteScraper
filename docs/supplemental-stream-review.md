@@ -56,15 +56,22 @@ Saved history expands to every raw spelling, account and physical stream ID,
 including pending local choices. Positive alias suppression can be restored and
 never removes a reviewed negative exclusion for that name.
 
-Saved name effects are validated automatically in the background after successful
-durable decisions, Undo, relevant draft changes and successful explicit snapshots.
-A750ms quiet period coalesces a burst. One server-owned child serializes the actual
-prospective lineup and protected baseline through unchanged Exact95 on the same
-immutable inventory. Primary refresh has priority, obsolete work is cancelled and
-awaited, and one transient retry is allowed before stable actionable failure.
-Reload review recovers failure once; polling only observes cached state. Shutdown
-cancels process-owned work. No Python or full draft construction runs inside a
-save lock or durable acknowledgement. Reads and generation never launch checks.
+Saved choices do not start a supplemental scan while any current review
+cards remain, including cards outside the visible page. When the last choice
+clears the full queue, the server runs a final check before marking the step
+complete. Undo only removes the saved choice and reloads the cached review.
+If the queue is empty but the current review remains incomplete, use **Final
+check**. **Load more** never starts matching.
+
+The final check uses the actual prospective JSON, protected baseline and last
+successfully captured stream inventory. A 750 ms quiet period coalesces choices;
+primary refresh has priority, obsolete work is cancelled, and one transient
+retry is allowed. Checks may reveal more cards, which must then be resolved.
+Confirmed names absent from the captured inventory appear in **Coverage
+warnings**. Use **Remove** beside an absent name to clear only that saved
+confirmation for the named target, without clearing other members of the
+original group or starting a check. If a refresh finds the same name again
+or changes the warning, removal must be retried on the current review.
 
 Newly exposed extras enter the same Confirm/Deny queue; none are automatically
 denied. Completed still-eligible offers survive a replacement-running check.

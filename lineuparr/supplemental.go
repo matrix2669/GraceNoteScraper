@@ -98,7 +98,7 @@ func (s *Service) SaveSupplementalDecisions(source, inputToken string, decisions
 			identical++
 		}
 		for _, old := range s.store.state.MatchDecisions {
-			if old.ChannelID == d.ChannelID && (old.StreamFingerprint == d.StreamFingerprint || literalSupplementalName(old.StreamName) == literalSupplementalName(d.StreamName)) {
+			if old.ChannelID == d.ChannelID && old.DispatcharrFingerprint == d.DispatcharrFingerprint && (old.StreamFingerprint == d.StreamFingerprint || literalSupplementalName(old.StreamName) == literalSupplementalName(d.StreamName)) {
 				return ErrStaleReview
 			}
 		}
@@ -194,7 +194,7 @@ func (s *Service) ProjectSupplementalDecisions(draft *Draft, source, connection 
 			}
 			protected := false
 			for _, old := range primary {
-				if old.ChannelID == d.ChannelID && (old.StreamFingerprint == d.StreamFingerprint || literalSupplementalName(old.StreamName) == literalSupplementalName(d.StreamName)) {
+				if old.ChannelID == d.ChannelID && old.DispatcharrFingerprint == d.DispatcharrFingerprint && (old.StreamFingerprint == d.StreamFingerprint || literalSupplementalName(old.StreamName) == literalSupplementalName(d.StreamName)) {
 					protected = true
 					break
 				}

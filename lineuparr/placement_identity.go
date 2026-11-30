@@ -11,11 +11,36 @@ import (
 // row ID observed at multiple positions is never used to apply an old decision
 // to any of those positions, even if later partial data shows just one.
 func (s *Service) StabilizePlacementKeys(fingerprint string, inputs []InputChannel) error {
-	distinct := make(map[string]map[string]bool)
-	identity := func(in InputChannel) string {
-		raw, _ := json.Marshal([]string{strings.TrimSpace(in.StationID), strings.TrimSpace(in.Number)})
-		return string(raw)
+	observed := observedPlacementCollisions(inputs)
+	blocked, err := s.store.rememberPlacementCollisions(fingerprint, observed)
+	if err != nil {
+		return err
 	}
+	stabilizePlacementKeys(fingerprint, inputs, blocked)
+	return nil
+}
+
+// PreviewPlacementKeys uses observed and already-persisted collisions without
+// recording new durable decisions just to render a presentation.
+func (s *Service) PreviewPlacementKeys(fingerprint string, inputs []InputChannel) {
+	blocked := observedPlacementCollisions(inputs)
+	s.store.mu.Lock()
+	for raw, v := range s.store.state.PlacementCollisions[fingerprint] {
+		if v {
+			blocked[raw] = true
+		}
+	}
+	s.store.mu.Unlock()
+	stabilizePlacementKeys(fingerprint, inputs, blocked)
+}
+
+func placementIdentity(in InputChannel) string {
+	raw, _ := json.Marshal([]string{strings.TrimSpace(in.StationID), strings.TrimSpace(in.Number)})
+	return string(raw)
+}
+
+func observedPlacementCollisions(inputs []InputChannel) map[string]bool {
+	distinct := make(map[string]map[string]bool)
 	for _, in := range inputs {
 		raw := strings.TrimSpace(in.PlacementID)
 		if raw == "" || strings.TrimSpace(in.StationID) == "" || strings.TrimSpace(in.Number) == "" {
@@ -24,7 +49,7 @@ func (s *Service) StabilizePlacementKeys(fingerprint string, inputs []InputChann
 		if distinct[raw] == nil {
 			distinct[raw] = make(map[string]bool)
 		}
-		distinct[raw][identity(in)] = true
+		distinct[raw][placementIdentity(in)] = true
 	}
 	observed := make(map[string]bool)
 	for raw, ids := range distinct {
@@ -32,21 +57,20 @@ func (s *Service) StabilizePlacementKeys(fingerprint string, inputs []InputChann
 			observed[raw] = true
 		}
 	}
-	blocked, err := s.store.rememberPlacementCollisions(fingerprint, observed)
-	if err != nil {
-		return err
-	}
+	return observed
+}
+
+func stabilizePlacementKeys(fingerprint string, inputs []InputChannel, blocked map[string]bool) {
 	for i := range inputs {
 		in := &inputs[i]
 		if !blocked[strings.TrimSpace(in.PlacementID)] {
 			continue
 		}
-		raw, _ := json.Marshal([]string{fingerprint, identity(*in)})
+		raw, _ := json.Marshal([]string{fingerprint, placementIdentity(*in)})
 		digest := sha256.Sum256(raw)
 		in.Key = "position:v1:" + hex.EncodeToString(digest[:])
 		in.AmbiguousLegacyPlacement = true
 	}
-	return nil
 }
 
 func (s *StateStore) rememberPlacementCollisions(fingerprint string, observed map[string]bool) (map[string]bool, error) {

@@ -253,7 +253,7 @@ func (s *dispatcharrServer) buildSupplementalReviewFrom(draft *builder.Draft, co
 			}
 		}
 		for _, old := range primary {
-			if old.ChannelID == d.ChannelID && (old.StreamFingerprint == d.StreamFingerprint || supplementalLiteral(old.StreamName) == supplementalLiteral(d.StreamName)) {
+			if old.ChannelID == d.ChannelID && old.DispatcharrFingerprint == d.DispatcharrFingerprint && (old.StreamFingerprint == d.StreamFingerprint || supplementalLiteral(old.StreamName) == supplementalLiteral(d.StreamName)) {
 				g.NeedsReview = true
 				g.ReviewWarning = "A saved primary decision now covers this literal name. Primary policy takes precedence; this supplemental selector is inactive. Undo remains available."
 				break
@@ -307,7 +307,7 @@ func (s *dispatcharrServer) buildSupplementalReviewFrom(draft *builder.Draft, co
 		}
 		reviewed := false
 		for _, p := range primary {
-			if p.ChannelID == d.ChannelID && (p.StreamFingerprint == d.StreamFingerprint || supplementalLiteral(p.StreamName) == supplementalLiteral(d.StreamName)) {
+			if p.ChannelID == d.ChannelID && p.DispatcharrFingerprint == d.DispatcharrFingerprint && (p.StreamFingerprint == d.StreamFingerprint || supplementalLiteral(p.StreamName) == supplementalLiteral(d.StreamName)) {
 				reviewed = true
 				break
 			}
@@ -319,6 +319,7 @@ func (s *dispatcharrServer) buildSupplementalReviewFrom(draft *builder.Draft, co
 		rows = append(rows, d)
 	}
 	groups := supplementalGroups(rows, false)
+	groups = s.appendConflictGroups(groups, draft, snapshot, config.Fingerprint())
 	for i := range groups {
 		g := &groups[i]
 		c := current[g.ChannelID]
@@ -328,7 +329,9 @@ func (s *dispatcharrServer) buildSupplementalReviewFrom(draft *builder.Draft, co
 		}
 	}
 	response.CandidateCount = len(groups)
-	response.CandidateStreamCount = len(rows)
+	for _, group := range groups {
+		response.CandidateStreamCount += group.StreamCount
+	}
 	response.Candidates = groups
 	if len(groups) > limit {
 		response.Candidates = groups[:limit]
@@ -413,7 +416,7 @@ func (s *dispatcharrServer) handleSupplementalDecision(w http.ResponseWriter, r 
 			}
 		}
 		s.reviewMu.Unlock()
-		s.signalImpact()
+		s.deferImpactAfterUndo()
 		writeLineuparrJSON(w, 200, map[string]bool{"saved": true})
 		return
 	}
@@ -441,9 +444,25 @@ func (s *dispatcharrServer) handleSupplementalDecision(w http.ResponseWriter, r 
 		rows[i].Decision = choice
 		rows[i].OperationID = operation
 	}
+	proofToken, exportNameToken := "", ""
+	if fingerprint := conflictEvidence(rows[0]); fingerprint != "" && op.State == "offered" {
+		for _, row := range rows {
+			if conflictEvidence(row) != fingerprint {
+				http.Error(w, "Supplemental proposal is no longer current; reload review", 409)
+				return
+			}
+		}
+		var admitted bool
+		proofToken, exportNameToken, admitted = s.conflictReviewState(fingerprint)
+		if !admitted {
+			http.Error(w, "Supplemental proposal is no longer current; reload review", 409)
+			return
+		}
+	}
+	var removed []string
 	if !s.saveWhileCurrent(connection, config, func() error {
 		return s.commitAdmittedDecision(a.common, func() error {
-			return s.lineup.builder.SaveSupplementalDecisions(config.Fingerprint(), a.common.inputs.choices, rows, op.State == "saved", func(write func() error) error {
+			guard := func(write func() error) error {
 				// Match review publication's lock order: builder, review, inventory.
 				// Publish the receipt only after a successful write, while the builder
 				// lock still prevents a GET from observing a durable choice with an
@@ -462,6 +481,9 @@ func (s *dispatcharrServer) handleSupplementalDecision(w http.ResponseWriter, r 
 				if err := write(); err != nil {
 					return err
 				}
+				if current.State == "offered" {
+					s.retireOverlappingPrimaryOffersLocked(rows)
+				}
 				current.State, current.Decision = "saved", choice
 				current.Members = nil
 				for _, d := range rows {
@@ -469,12 +491,21 @@ func (s *dispatcharrServer) handleSupplementalDecision(w http.ResponseWriter, r 
 				}
 				s.operations[operation] = current
 				return nil
-			})
+			}
+			if proofToken != "" {
+				var err error
+				removed, err = s.lineup.builder.ReplaceConflictingStreamChoices(config.Fingerprint(), a.common.inputs.choices, proofToken, exportNameToken, rows, guard)
+				return err
+			}
+			return s.lineup.builder.SaveSupplementalDecisions(config.Fingerprint(), a.common.inputs.choices, rows, op.State == "saved", guard)
 		})
 	}, w) {
 		return
 	}
-	s.signalImpact()
+	s.retireReplacedOperations(removed, operation)
+	if op.State == "offered" {
+		s.signalDecisionImpact()
+	}
 	writeLineuparrJSON(w, 200, map[string]bool{"saved": true})
 }
 

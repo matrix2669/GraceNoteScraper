@@ -27,7 +27,11 @@ func AttachDraftSignatures(draft *Draft) error {
 func customizationSignature(channels []DraftChannel) string {
 	rows := make([]string, 0, len(channels))
 	for _, channel := range channels {
-		rows = append(rows, fmt.Sprintf("%q\x00%t\x00%q", channel.ID, channel.Included, cleanCategory(channel.Category)))
+		row := fmt.Sprintf("%q\x00%t\x00%q", channel.ID, channel.Included, cleanCategory(channel.Category))
+		if channel.CustomName != "" {
+			row += fmt.Sprintf("\x00%q", channel.CustomName)
+		}
+		rows = append(rows, row)
 	}
 	sort.Strings(rows)
 	return hashSignature(rows)

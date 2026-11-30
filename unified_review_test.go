@@ -115,6 +115,11 @@ func TestUnifiedCoordinatorBurstReadsCacheFailureAndShutdown(t *testing.T) {
 			return dispatcharr.ImpactResult{}, ctx.Err()
 		}
 	}
+	for _, other := range review.Supplemental.Candidates[1:] {
+		if w := supplementalRequest(t, s, "POST", "/decision", supplementalSaveBody(review, other)); w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+	}
 	s.startImpactCoordinator(context.Background())
 	defer s.stopImpactCoordinator()
 	g := review.Supplemental.Candidates[0]
@@ -161,6 +166,11 @@ func TestUnifiedCoordinatorFiniteRetry(t *testing.T) {
 	s.impactRunner = func(context.Context, dispatcharr.ImpactRequest) (dispatcharr.ImpactResult, error) {
 		calls.Add(1)
 		return dispatcharr.ImpactResult{}, errors.New("transient fixture")
+	}
+	for _, other := range review.Supplemental.Candidates[1:] {
+		if w := supplementalRequest(t, s, "POST", "/decision", supplementalSaveBody(review, other)); w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
 	}
 	s.startImpactCoordinator(context.Background())
 	defer s.stopImpactCoordinator()
@@ -297,15 +307,24 @@ func TestUnifiedHundredDistinctDurableChoicesCoalesce(t *testing.T) {
 	if calls.Load() != 0 {
 		t.Fatal("individual click ran consumer")
 	}
+	awaitImpact(t, s, "waiting-cards")
+	if calls.Load() != 0 {
+		t.Fatal("off-page choices did not block validation")
+	}
+	for _, g := range built.response.Supplemental.Candidates[100:] {
+		if w := supplementalRequest(t, s, "POST", "/decision", supplementalSaveBody(built.response, g)); w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+	}
 	awaitImpact(t, s, "complete")
 	if calls.Load() != 1 {
 		t.Fatal("burst did not coalesce", calls.Load())
 	}
 	cfg, _, _ := s.lineup.store.Get()
-	if len(s.lineup.builder.SupplementalDecisions(cfg.Fingerprint())) != 100 {
+	if len(s.lineup.builder.SupplementalDecisions(cfg.Fingerprint())) != 200 {
 		t.Fatal("durable choices lost")
 	}
-	t.Logf("100 distinct durable saves; one quiescent consumer; maximum save %v", maximum)
+	t.Logf("200 distinct durable saves; one quiescent consumer; maximum save %v", maximum)
 }
 
 func TestUnifiedPrimaryRefreshWinsDuringBackgroundPreparation(t *testing.T) {
@@ -331,7 +350,7 @@ func TestUnifiedPrimaryRefreshWinsDuringBackgroundPreparation(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		s.impactMu.Lock()
-		preparing := s.impactLifecycle == "preparing"
+		preparing := s.impactLifecycle == "queued"
 		s.impactMu.Unlock()
 		if preparing {
 			break
@@ -350,8 +369,10 @@ func TestUnifiedPrimaryRefreshWinsDuringBackgroundPreparation(t *testing.T) {
 		t.Fatal("consumer launched during primary refresh")
 	}
 	s.endImpactRefresh()
-	awaitImpact(t, s, "complete")
-	if calls.Load() != 1 {
-		t.Fatal("latest validation did not resume after primary publication", calls.Load())
+	// Once review can resume, its current cards still take priority. No
+	// consumer can be launched simply to test the refresh lock.
+	awaitImpact(t, s, "waiting-cards")
+	if calls.Load() != 0 {
+		t.Fatal("refresh completion bypassed the current queue", calls.Load())
 	}
 }

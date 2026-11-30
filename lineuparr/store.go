@@ -105,7 +105,10 @@ func (s *StateStore) Update(fingerprint, channelID string, update ChannelUpdate)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.ensureSourceLocked(fingerprint)
+	backup := cloneReviewState(s.state)
+	if update.Included != nil || update.Category != nil {
+		s.ensureSourceLocked(fingerprint)
+	}
 	override := s.state.Channels[channelID]
 	if update.Included != nil {
 		included := *update.Included
@@ -122,9 +125,29 @@ func (s *StateStore) Update(fingerprint, channelID string, update ChannelUpdate)
 			override.CategoryReview = &copy
 		}
 	}
-	s.state.Channels[channelID] = override
-	s.clearCustomizationLocked()
-	return s.saveLocked()
+	if update.CustomName != nil {
+		if s.state.CustomNameSourceFingerprint != fingerprint {
+			s.state.CustomNameSourceFingerprint = fingerprint
+			s.state.CustomNames = nil
+		}
+		if *update.CustomName == "" {
+			delete(s.state.CustomNames, channelID)
+		} else {
+			if s.state.CustomNames == nil {
+				s.state.CustomNames = make(map[string]CustomNameOverride)
+			}
+			s.state.CustomNames[channelID] = CustomNameOverride{*update.CustomName, *update.CustomNameIdentity}
+		}
+	}
+	if update.Included != nil || update.Category != nil {
+		s.state.Channels[channelID] = override
+		s.clearCustomizationLocked()
+	}
+	if err := s.saveLocked(); err != nil {
+		s.state = backup
+		return err
+	}
+	return nil
 }
 
 func (s *StateStore) SetIncluded(fingerprint string, channelIDs []string, included bool) error {
@@ -331,6 +354,12 @@ func cloneReviewState(state State) State {
 	for k, v := range state.MatchDecisions {
 		next.MatchDecisions[k] = v
 	}
+	if state.CustomNames != nil {
+		next.CustomNames = make(map[string]CustomNameOverride, len(state.CustomNames))
+		for k, v := range state.CustomNames {
+			next.CustomNames[k] = v
+		}
+	}
 	return next
 }
 
@@ -395,6 +424,7 @@ func (s *StateStore) clearCustomizationLocked() {
 }
 
 func (s *StateStore) ensureSourceLocked(fingerprint string) {
+	customNames, customNameSource := s.state.CustomNames, s.state.CustomNameSourceFingerprint
 	if s.state.SourceFingerprint == fingerprint {
 		return
 	}
@@ -412,6 +442,7 @@ func (s *StateStore) ensureSourceLocked(fingerprint string) {
 		Channels:              make(map[string]ChannelOverride),
 		MatchDecisions:        make(map[string]MatchDecision),
 	}
+	s.state.CustomNames, s.state.CustomNameSourceFingerprint = customNames, customNameSource
 }
 
 func (s *StateStore) saveLocked() error {

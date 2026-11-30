@@ -35,8 +35,16 @@ const helper=require('./review_fixture_helpers.cjs')(html);
  c.api=async()=>{throw Error('write failed')};await assert.rejects(c.saveMatchDecision('bad','denied',1));assert.equal(c.matchActionState('bad').state,'failed');milestones.push('definite-write-failure');
  c.pendingDecisions.add('pending');assert.match(c.reviewActionBlock('pending','confirmed'),/already queued/);assert.match(c.reviewActionBlock('','',true),/Waiting for/);assert.equal(c.reviewActionBlock('other','confirmed'),'');c.pendingDecisions.clear();
  c.builderResetPending=true;assert.match(c.reviewActionBlock('other','confirmed'),/reset/);c.builderResetPending=false;c.dispatchBusy=true;assert.match(c.reviewActionBlock(),/in progress/);milestones.push('guard-reasons');
- const u={...c,dispatchBusy:false,matchReview:{},decisionRevision:0,workflowRemote:{},showMessage(text){u.message=text},setDispatchControls(){},renderGuidedWorkflow(){},api:async()=>({saved:true}),reloadDraft:async()=>{throw Error('read offline')},loadMatchReview:async()=>{}};
- vm.createContext(u);vm.runInContext(helper+section('    async function clearDecision(','    function setDispatchControls('),u);await u.clearDecision('saved');assert.match(u.message,/Match review undone.*Could not update/);assert.equal(u.dispatchBusy,false);milestones.push('durable-undo-read-failure');
+ let undoRead;
+ const u={...c,dispatchBusy:false,matchReview:{},decisionRevision:0,workflowRemote:{},
+  matchReconcileTimer:null,undoReviewPending:false,publicationViewSnapshot:()=>({}),samePublicationView:()=>true,
+  acceptSupplementalImpact:result=>result,renderMatchReview(){},showMessage(text){u.message=text},
+  setDispatchControls(){},renderGuidedWorkflow(){},api:async()=>({saved:true}),
+  clearTimeout(){},setTimeout(callback){undoRead=callback;return 1},
+  reloadDraft:async()=>{throw Error('read offline')},loadMatchReview:async()=>true};
+ vm.createContext(u);vm.runInContext(helper+section('    async function clearDecision(','    function setDispatchControls('),u);
+ await u.clearDecision('saved');assert.match(u.message,/Match review undone/);assert.equal(u.dispatchBusy,false);
+ await undoRead();assert.match(u.message,/Could not reload the draft/);assert.equal(u.dispatchBusy,false);milestones.push('durable-undo-read-failure');
  const recovery={...c,dispatchBusy:false,pendingDecisions:new Set(),showMessage(text){recovery.message=text},reloadDraft:async()=>{throw Error('draft unavailable')},loadMatchReview:async()=>{},setDispatchControls(){},renderGuidedWorkflow(){}};
  vm.createContext(recovery);vm.runInContext(helper,recovery);recovery.renderMatchRecovery=()=>{};
  recovery.matchActionState('receipt','uncertain',{operation:'receipt-op',decision:'confirmed',scope:'scope',source:'fixture',job:null});recovery.api=async()=>({operation:'receipt-op',key:'receipt',decision:'confirmed',state:'saved'});

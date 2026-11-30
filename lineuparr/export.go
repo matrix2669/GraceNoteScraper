@@ -10,8 +10,18 @@ import (
 )
 
 func ExportFromDraft(draft *Draft) ExportFile {
+	return exportForChannels(draft, shareCollapsedPlacementRules(draft.Channels))
+}
+
+// ExportCustomizedDraft is for user-requested LineupARR files only. Internal
+// matching and automatic canonical-name proofs use ExportFromDraft instead.
+func ExportCustomizedDraft(draft *Draft) ExportFile {
+	return exportForChannels(draft, exportDisplayChannels(shareCollapsedPlacementRules(draft.Channels)))
+}
+
+func exportForChannels(draft *Draft, channels []DraftChannel) ExportFile {
 	categories := make(map[string][]ExportChannel)
-	for _, channel := range shareCollapsedPlacementRules(draft.Channels) {
+	for _, channel := range channels {
 		if !channel.Included {
 			continue
 		}
@@ -36,7 +46,7 @@ func ExportFromDraft(draft *Draft) ExportFile {
 		})
 	}
 
-	orderCollapsedPlacementRows(categories, draft.Channels)
+	orderCollapsedPlacementRows(categories, channels)
 	sourceNames := make([]string, 0, len(draft.Sources))
 	for _, source := range draft.Sources {
 		if source.ID == "gracenote" || source.Matched > 0 {

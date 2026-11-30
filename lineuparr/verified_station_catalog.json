@@ -17118,6 +17118,7 @@
     {
       "stationId": "60953",
       "name": "Showtime 2",
+      "presentationName": "Showtime 2 West",
       "aliases": [],
       "reviewAliases": [
         "Showtime 2"
@@ -17150,6 +17151,7 @@
     {
       "stationId": "60945",
       "name": "Showtime Extreme",
+      "presentationName": "Showtime Extreme West",
       "aliases": [],
       "reviewAliases": [
         "Showtime Extreme"

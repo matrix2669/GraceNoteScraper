@@ -52,16 +52,16 @@ type supplementalImpactResponse struct {
 	Message          string                  `json:"message"`
 }
 type supplementalImpactJob struct {
-	response                               supplementalImpactResponse
-	inputs                                 reviewInputsRevision
-	snapshot, inventory, state, connection string
-	cancel                                 context.CancelFunc
-	done                                   chan struct{}
-	reset                                  uint64
+	response                                                supplementalImpactResponse
+	inputs                                                  reviewInputsRevision
+	snapshot, inventory, state, connection, exportNameToken string
+	cancel                                                  context.CancelFunc
+	done                                                    chan struct{}
+	reset                                                   uint64
 }
 
 func (s *dispatcharrServer) impactCurrent(job *supplementalImpactJob) bool {
-	if job == nil || job.reset != s.lineup.builder.ResetGeneration() || job.inputs != s.lineup.reviewInputsRevision() || job.state != s.lineup.builder.ReviewStateToken() || job.inventory != s.inventoryObservationToken() {
+	if job == nil || job.reset != s.lineup.builder.ResetGeneration() || job.inputs != s.lineup.reviewInputsRevision() || job.state != s.lineup.builder.ReviewStateToken() || job.inventory != s.inventoryObservationToken() || (job.exportNameToken != "" && job.exportNameToken != s.lineup.builder.ExportNameToken()) {
 		return false
 	}
 	conn, connected := s.config.Get()
@@ -89,6 +89,20 @@ func (s *dispatcharrServer) impactResponse() supplementalImpactResponse {
 	if lifecycle != "" {
 		response.State = lifecycle
 		response.Message = "Validating saved choices in the background. You can continue reviewing or generate the lineup."
+		switch lifecycle {
+		case "checking-queue":
+			response.Message = "Checking for remaining review cards before final validation."
+		case "waiting-cards":
+			response.Message = "Review remaining cards before final validation."
+			response.FindingsStale = true
+		case "refresh-required":
+			response.Message = "Refresh streams to rebuild the current review before final validation."
+		case "failed":
+			response.Message = "Could not check the current review queue. Reload review to retry."
+		case "check-needed":
+			response.Message = "Undo saved. Review any remaining cards, or run Final check when no cards remain."
+			response.FindingsStale = true
+		}
 		return response
 	}
 	if job == nil {
@@ -140,6 +154,9 @@ func (s *dispatcharrServer) handleSupplementalImpact(w http.ResponseWriter, r *h
 	}
 	s.impactMu.Lock()
 	automatic := s.impactSignal != nil
+	if !automatic && s.impactLifecycle == "check-needed" {
+		s.impactLifecycle = ""
+	}
 	s.impactMu.Unlock()
 	if automatic {
 		s.recoverImpact()
@@ -155,7 +172,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	s.impactLaunchMu.Lock()
 	defer s.impactLaunchMu.Unlock()
 	s.impactMu.Lock()
-	refreshing := s.impactRefreshes > 0
+	refreshing := s.impactRefreshes > 0 || (automatic && s.impactLifecycle == "check-needed")
 	s.impactMu.Unlock()
 	if refreshing {
 		http.Error(w, "Primary refresh has priority", 409)
@@ -163,6 +180,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	}
 	inputs := s.lineup.reviewInputsRevision()
 	state := s.lineup.builder.ReviewStateToken()
+	exportNameToken := s.lineup.builder.ExportNameToken()
 	config, configured, _ := s.lineup.store.Get()
 	conn, connected := s.config.Get()
 	s.reviewMu.RLock()
@@ -171,10 +189,6 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	var draft *builder.Draft
 	var ok bool
 	if automatic {
-		if configured && len(s.lineup.builder.SupplementalDecisions(config.Fingerprint())) == 0 {
-			writeLineuparrJSON(w, 200, supplementalImpactResponse{State: "idle", Rows: []supplementalImpactRow{}, Message: "No saved name effects require validation."})
-			return
-		}
 		// Reject missing/stale inventory before any draft work. Automatic validation
 		// never enters the ordinary builder's optional-source acquisition path.
 		if !configured || !connected || !s.automaticImpactSnapshotCurrent(snapshot, inputs, config, conn) || snapshot.reviewSources == nil || snapshot.reviewInputs == nil {
@@ -186,6 +200,12 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 		draft, config, _, ok = s.lineup.buildDraft(w, r)
 	}
 	if !ok {
+		return
+	}
+	// Validate the exact outgoing names and aliases, not only the internal
+	// names used by the 70% review snapshot.
+	if err := s.lineup.builder.ProjectCustomNames(draft, config.Fingerprint()); err != nil || exportNameToken != s.lineup.builder.ExportNameToken() {
+		http.Error(w, "Export names changed while preparing validation; reload review", http.StatusConflict)
 		return
 	}
 	channels, _ := dispatcharrSnapshotChannels(draft)
@@ -217,7 +237,9 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 		c.Aliases = remove(c.Aliases, c.SupplementalAliases)
 		c.ExcludedAliases = remove(c.ExcludedAliases, c.SupplementalExcludedAliases)
 	}
-	proposedExport, beforeExport := builder.ExportFromDraft(draft), builder.ExportFromDraft(&baseline)
+	// The baseline uses internal names; the proposed pass must also prove
+	// the effect of default and edited export labels, not only alias changes.
+	proposedExport, beforeExport := builder.ExportCustomizedDraft(draft), builder.ExportFromDraft(&baseline)
 	// Capture serialization date once, outside the key's scheduling identity.
 	proposedExport.Date = snapshot.fetchedAt.UTC().Format("2006-01-02")
 	beforeExport.Date = proposedExport.Date
@@ -231,8 +253,8 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 			missingGroups = true
 		}
 	}
-	job := &supplementalImpactJob{inputs: inputs, snapshot: snapshotIdentity(snapshot), inventory: s.inventoryObservationToken(), state: state, connection: conn.Fingerprint(), reset: s.lineup.builder.ResetGeneration(), done: make(chan struct{})}
-	key := supplementalHash([]any{request, job.snapshot, job.inventory, state, configurationToken(config), conn.Fingerprint(), inputs.policy, inputs.index, inputs.tmdb, inputs.choices, fmt.Sprintf("%p", inputs.guide), matcher.Revision, dispatcharr.ImpactProfile, dispatcharr.SupplementalRevision})
+	job := &supplementalImpactJob{inputs: inputs, snapshot: snapshotIdentity(snapshot), inventory: s.inventoryObservationToken(), state: state, connection: conn.Fingerprint(), exportNameToken: exportNameToken, reset: s.lineup.builder.ResetGeneration(), done: make(chan struct{})}
+	key := supplementalHash([]any{request, job.snapshot, job.inventory, state, job.exportNameToken, configurationToken(config), conn.Fingerprint(), inputs.policy, inputs.index, inputs.tmdb, inputs.choices, fmt.Sprintf("%p", inputs.guide), matcher.Revision, dispatcharr.ImpactProfile, dispatcharr.SupplementalRevision})
 	job.response = supplementalImpactResponse{ID: rand.Text(), Fingerprint: key, JSONHash: supplementalHash(json.RawMessage(proposed)), InventoryHash: snapshot.inventoryDigest, ConsumerRevision: matcher.Revision, Profile: dispatcharr.ImpactProfile, State: "running", Rows: []supplementalImpactRow{}, Message: "Checking prospective JSON against the same immutable successful inventory. Ordinary choices remain available."}
 	if !s.impactCurrent(job) {
 		http.Error(w, "Review changed while preparing impact; retry after your batch", 409)
@@ -264,7 +286,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 	s.impactMu.Lock()
-	if automatic && s.impactRefreshes > 0 {
+	if automatic && (s.impactRefreshes > 0 || s.impactLifecycle == "check-needed") {
 		s.impactMu.Unlock()
 		cancel()
 		http.Error(w, "Primary refresh has priority", 409)
@@ -313,7 +335,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 		current := s.impactCurrent(job)
 		rows := []supplementalImpactRow{}
 		if err == nil {
-			rows = compareSupplementalImpact(draft, snapshot.identityStreams, decisions, primary, result, conn.Fingerprint())
+			rows = compareSupplementalImpactExports(draft, snapshot.identityStreams, decisions, primary, result, conn.Fingerprint(), beforeExport, proposedExport)
 		}
 		publish := func() error {
 			s.impactMu.Lock()
@@ -405,17 +427,22 @@ func (s *dispatcharrServer) buildCapturedImpactDraft(w http.ResponseWriter, r *h
 }
 
 func compareSupplementalImpact(draft *builder.Draft, inventory []dispatcharr.IdentityStream, decisions map[string]builder.SupplementalDecision, primary map[string]builder.MatchDecision, result dispatcharr.ImpactResult, connection string) []supplementalImpactRow {
+	exported := builder.ExportCustomizedDraft(draft)
+	return compareSupplementalImpactExports(draft, inventory, decisions, primary, result, connection, exported, exported)
+}
+
+func compareSupplementalImpactExports(draft *builder.Draft, inventory []dispatcharr.IdentityStream, decisions map[string]builder.SupplementalDecision, primary map[string]builder.MatchDecision, result dispatcharr.ImpactResult, connection string, beforeExport, afterExport builder.ExportFile) []supplementalImpactRow {
 	// The export's stable per-category ordering retains target IDs internally.
 	// Names and serialized numbers are not unique identifiers (005.10 and 5.1
 	// serialize alike); never join or overwrite results using those display fields.
-	exported := builder.ExportFromDraft(draft)
 	before, after := map[string]map[string]bool{}, map[string]map[string]bool{}
 	for _, phase := range []struct {
-		rows []dispatcharr.ImpactMatch
-		dest map[string]map[string]bool
-	}{{result.Baseline, before}, {result.Proposed, after}} {
+		rows     []dispatcharr.ImpactMatch
+		dest     map[string]map[string]bool
+		exported builder.ExportFile
+	}{{result.Baseline, before, beforeExport}, {result.Proposed, after, afterExport}} {
 		for _, r := range phase.rows {
-			entries := exported.Categories[r.Category]
+			entries := phase.exported.Categories[r.Category]
 			if r.EntryIndex < 0 || r.EntryIndex >= len(entries) {
 				continue
 			}

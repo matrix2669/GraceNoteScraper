@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
+	"path/filepath"
+	"time"
 )
 
 // SourceCapture is an opaque immutable copy of the source bytes used by one
@@ -33,4 +36,28 @@ func (s *Service) BuildCaptured(ctx context.Context, lineup LineupContext, input
 	_ = json.Unmarshal(bytes, &lineup.AdditionalSources)
 	lineup.capturedSources = capture
 	return s.Build(ctx, lineup, inputs)
+}
+
+// BuildFromCachedSources is the read-only counterpart to Build for publishing
+// guide presentation. It uses the same configured source ordering and existing
+// caches only; a missing cache cannot start a provider HTTP request.
+func (s *Service) BuildFromCachedSources(ctx context.Context, lineup LineupContext, inputs []InputChannel) (*Draft, error) {
+	sources := s.sourceURLs(lineup)
+	cached := make([]remoteSource, 0, len(sources))
+	for _, source := range sources {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		parsed, err := url.Parse(source.URL)
+		if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+			continue
+		}
+		data, modified, err := readSourceCache(filepath.Join(s.options.CacheDir, shortHash(source.URL)+".json"))
+		if err == nil && time.Since(modified) < sourceCacheMaxAge {
+			source.Data, source.Status = data, "cached"
+			source.Message = "Using a fresh local source copy for guide presentation"
+			cached = append(cached, source)
+		}
+	}
+	return s.BuildCaptured(ctx, lineup, inputs, captureSources(cached, lineup.AdditionalSources))
 }

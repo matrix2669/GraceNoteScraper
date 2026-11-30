@@ -362,6 +362,10 @@
     .badge.unresolved { color: var(--warning); background: rgba(246,210,116,.09); }
     .badge.duplicate { color: var(--blue); background: rgba(140,200,255,.09); }
     .channel-actions { flex: 0 1 270px; gap: 8px; align-items: flex-start; }
+    .channel-custom-name { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 6px; width: min(24rem, 100%); margin-top: 6px; }
+    .channel-custom-name input { min-width: 0; width: 100%; }
+    .channel-custom-name button { padding-inline: 9px; font-size: 12px; white-space: nowrap; }
+    .channel-custom-name .name-conflict { grid-column: 1 / -1; font-size: .85rem; }
     .category-review-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); gap: 18px; padding: 16px 0; border-top: 1px solid var(--line); align-items: center; }
     .category-review-toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; padding-bottom: 14px; }
     .category-review-toolbar label { flex: 1 1 220px; min-width: 0; color: var(--muted); font-size: 11px; }
@@ -394,7 +398,9 @@
     .builder-panel.compact .channel-main { align-items: center; }
     .builder-panel.compact .include-toggle { height: 30px; }
     .builder-panel.compact .channel-number { padding-top: 0; }
-    .builder-panel.compact .channel-copy { display: flex; align-items: baseline; gap: 8px; }
+    .builder-panel.compact .channel-copy { display: flex; align-items: center; gap: 8px; }
+    .builder-panel.compact .channel-name-button { min-width: 0; }
+    .builder-panel.compact .channel-custom-name { flex: 0 1 24rem; min-width: min(17rem, 100%); margin-top: 0; }
     .builder-panel.compact .channel-meta,
     .builder-panel.compact .badges,
     .builder-panel.compact details { display: none; }
@@ -447,6 +453,8 @@
       .channel-card { padding: 14px 12px; }
       .channel-number { flex-basis: 48px; }
       .channel-copy { flex-basis: calc(100% - 96px); }
+      .builder-panel.compact .channel-copy { flex-direction: column; align-items: flex-start; }
+      .builder-panel.compact .channel-custom-name { flex: 0 0 auto; min-width: 0; }
       .channel-actions { margin-left: 83px; }
       .channel-card > details { margin-left: 83px; }
       .source-row { align-items: flex-start; }
@@ -656,10 +664,20 @@
         <div id="match-save-recovery" role="status" hidden></div>
         <div id="supplemental-impact-panel">
           <p id="supplemental-impact-status" role="status" aria-live="polite"></p>
+          <button type="button" id="match-final-check" hidden aria-describedby="supplemental-impact-status">Final check</button>
           <div id="supplemental-impact-progress" hidden><progress aria-label="Review checks" aria-describedby="supplemental-impact-status" style="width:100%"></progress></div>
-          <div id="supplemental-impact-results"></div>
         </div>
         <div class="match-list" id="match-list"></div>
+        <details id="supplemental-impact-findings" hidden>
+          <summary id="supplemental-impact-summary">Review check findings</summary>
+          <p class="privacy-note">These findings describe possible matching effects. The check does not change saved confirmations.</p>
+          <div id="supplemental-impact-results"></div>
+        </details>
+        <details id="supplemental-impact-coverage" hidden>
+          <summary id="supplemental-coverage-summary">Coverage warnings</summary>
+          <p class="privacy-note">Missing or unmatched streams do not require Confirm or Deny.</p>
+          <div id="supplemental-coverage-results"></div>
+        </details>
         <details id="decision-history">
           <summary>Reviewed matches</summary>
           <div class="decision-list" id="decision-list"></div>
@@ -1420,9 +1438,10 @@
         loadMatchReview.failed = false;
         document.getElementById('match-reload').hidden = true;
         matchReview = review;
+        undoReviewPending=false;
         review.supplementalImpact=acceptSupplementalImpact(review.supplementalImpact,publicationOwner,observationRead);
         for (const [key, action] of matchActionState.states || []) {
-          if (action.needsAdmission && review.decisionTokens?.[key] && review.decisionTokens[key] !== action.operation) matchActionState(key, 'failed', {needsAdmission:false,job:null});
+          if (action.needsAdmission && review.decisionTokens?.[key] && (action.staleProposal || review.decisionTokens[key] !== action.operation)) matchActionState(key, 'failed', {needsAdmission:false,staleProposal:false,job:null});
         }
         const refreshAdmission = await reconcileMatchActionStates(review);
         if (requestNumber !== matchReviewRequest || revision !== decisionRevision || epoch !== dispatchReviewEpoch || !samePublicationView(publicationOwner)) return;
@@ -1441,7 +1460,7 @@
         recoverMatchActions.refreshAdmission = false;
         renderMatchReview();
         finishReviewProgress(progress, !reviewQueueFacts().empty || (observationRead.request === validationAcceptedRead && observationRead.editRevision === localEditRevision));
-        if (['queued','preparing','running'].includes(review.supplementalImpact.state)) scheduleValidationPoll();
+        if (['checking-queue','queued','preparing','running'].includes(review.supplementalImpact.state)) scheduleValidationPoll();
         return true;
       } catch (error) {
         if (requestNumber !== matchReviewRequest || revision !== decisionRevision || epoch !== dispatchReviewEpoch || !samePublicationView(publicationOwner)) return false;
@@ -1524,7 +1543,7 @@
       if (read.request<validationAcceptedRead || read.editRevision!==localEditRevision) return supplementalImpactResult || normalizeSupplementalImpact(null);
       validationAcceptedRead=read.request;
       const accepted=normalizeSupplementalImpact(result);
-      if (typeof reviewProgress !== 'undefined' && ownsReviewProgress(reviewProgress) && reviewProgress.error && ['queued','preparing','running'].includes(accepted.state)) reviewProgress=null;
+      if (typeof reviewProgress !== 'undefined' && ownsReviewProgress(reviewProgress) && reviewProgress.error && ['checking-queue','queued','preparing','running'].includes(accepted.state)) reviewProgress=null;
       supplementalImpactResult=accepted;
       matchReviewImpactOwner=owner;
       const key=supplementalObservationKey(accepted,owner);
@@ -1548,6 +1567,7 @@
     function noteLocalExportEdit() { localEditRevision++; }
     function retirePublicationView() {
       clearReviewProgress();
+      undoReviewPending=false;
       publicationViewEpoch++;
       publicationTransitionRevision++;
       observedPublication=null;
@@ -1590,29 +1610,78 @@
       renderSupplementalImpact(impact, token.owner);
     }
     function updateReviewQueue(latest) {
-      // Counts/tokens advance without replacing or reordering an active page.
+      // Keep the active page's order, not offers removed by the server. The
+      // admission map covers all current candidates, including keys off-page.
+      const tokens = latest.decisionTokens || {};
+      if (latest.operationScope) {
+        const visible = new Map((latest.candidates || []).map(candidate => [candidate.key, candidate]));
+        const sameOffer = key => latest.operationScope === matchReview.operationScope &&
+          Object.hasOwn(tokens, key) && tokens[key] === matchReview.decisionTokens?.[key];
+        matchReview.candidates = (matchReview.candidates || []).flatMap(candidate => {
+          if (!Object.hasOwn(tokens, candidate.key)) return [];
+          const fresh = visible.get(candidate.key);
+          if (fresh) return [fresh];
+          // A key can survive changes to its offered members. Never pair a new
+          // token or scope with an old payload that the response did not include.
+          if (!sameOffer(candidate.key)) return [];
+          if (!candidate.alternatives?.length) return [candidate];
+          return [{...candidate, alternatives:candidate.alternatives.filter(alternate => sameOffer(alternate.key))}];
+        });
+        matchReview.operationScope = latest.operationScope;
+        matchReview.decisionTokens = tokens;
+        for (const [key, action] of matchActionState.states || []) {
+          if (action.needsAdmission && action.staleProposal && tokens[key]) matchActionState(key, 'failed', {needsAdmission:false,staleProposal:false,job:null});
+        }
+      }
       matchReview.supplementalImpact=latest.supplementalImpact;
       matchReview.reviewStatus=latest.reviewStatus;
       matchReview.supplemental=latest.supplemental;
       matchReview.supplementalMerged=latest.supplementalMerged;
       matchReview.candidateCount=latest.candidateCount;
       matchReview.candidateStreamCount=latest.candidateStreamCount;
-      matchReview.decisionTokens={...matchReview.decisionTokens,...latest.decisionTokens};
+      matchReview.coverage=latest.coverage ?? matchReview.coverage;
       workflowRemote.dispatch=matchReview;
     }
     async function reconcileWorkflowReview(review, owner, read) {
-      if (!matchReview || !Array.isArray(matchReview.candidates) || matchReview.candidates.length ||
-          !['complete','idle'].includes(review?.supplementalImpact?.state) ||
+      const state = review?.supplementalImpact?.state;
+      const active = ['checking-queue','queued','preparing','running'].includes(state);
+      if (!matchReview || !Array.isArray(matchReview.candidates) || pendingDecisions.size || els.alternativeDialog.hasAttribute('open') ||
+          (!active && !['complete','idle'].includes(state)) ||
           read.request !== validationAcceptedRead || read.editRevision !== localEditRevision || !samePublicationView(owner)) return;
+      if (active && (dispatchBusy || !matchReview.candidates.length || !review.operationScope)) return;
+      const sameOffer = key => !!review.decisionTokens?.[key] && review.decisionTokens[key] === matchReview.decisionTokens?.[key];
+      if (matchReview.candidates.length && (!review.operationScope ||
+          (matchReview.operationScope === review.operationScope && matchReview.candidates.every(candidate =>
+            sameOffer(candidate.key) && (candidate.alternatives || []).every(alternate => sameOffer(alternate.key)))))) return;
       // A newer accepted terminal read retires older status callbacks. Reuse an
       // owned load/retry instead of starting a second refill or poll loop.
       const latest=mergeSupplementalReview(review);
       const facts=reviewQueueFacts(latest);
+      // A background name check can already rotate review admissions while it
+      // is still preparing. Reconcile visible offers without stopping its poll.
+      if (active) {
+        if (facts.valid && !(latest.candidateCount === 0 && latest.candidates.length)) {
+          updateReviewQueue(latest);
+          renderMatchReview();
+          // A low-limit workflow read can rotate every visible offer without
+          // supplying any of their new payloads. Fetch the current cached page
+          // once if actionable proposals remain, not another validation or scan.
+          await refillResolvedPage();
+        }
+        return;
+      }
       const existing=ownsReviewProgress() ? reviewProgress : null;
       if (existing) existing.pollRequest=null;
       clearTimeout(validationPollTimer);
       ++supplementalImpactRequest;
       if (existing && ((!existing.error && existing.phase==='proposals') || (existing.error && !facts.zero))) return;
+      if (matchReview.candidates.length && facts.valid && !(latest.candidateCount === 0 && latest.candidates.length)) {
+        // Progress tokens are only for the empty-list boundary. An active page
+        // still has to drop revoked offers before returning without a spinner.
+        updateReviewQueue(latest);
+        renderMatchReview();
+        if (!reviewQueueFacts().empty || facts.zero) return;
+      }
       const progress=existing || beginReviewProgress('results',owner);
       if (!progress) return;
       progress.pollRequest=null;
@@ -1628,14 +1697,67 @@
       } catch (_) { finishReviewProgress(progress,false); }
     }
     let validationPollTimer;
+    let finalReviewRequest = null;
+    let undoReviewPending = false;
+
+    function finalReviewAvailable(result) {
+      if (undoReviewPending || dispatchBusy || dispatchConnectionError ||
+          !dispatchConfig?.configured || pendingDecisions.size || hasUncertainMatchActions() ||
+          els.alternativeDialog?.hasAttribute('open') || !reviewQueueFacts().zero ||
+          matchReview?.reviewStatus !== 'current' || matchReview.supplemental?.complete === false) return false;
+      if (['checking-queue','queued','preparing','running','refresh-required'].includes(result?.state)) return false;
+      return result?.state!=='complete' || !!result?.unresolved ||
+        !!result?.findingsStale || (ownsReviewProgress() && !!reviewProgress.error);
+    }
+
+    function renderFinalReviewButton(result) {
+      const button=document.getElementById('match-final-check');
+      if (!button) return;
+      const sending=!!finalReviewRequest && samePublicationView(finalReviewRequest.owner);
+      button.hidden=!sending && !finalReviewAvailable(result);
+      button.disabled=sending;
+      button.textContent=sending ? 'Starting final check…' : 'Final check';
+    }
+
+    async function runFinalReviewCheck() {
+      const currentImpact=supplementalImpactResult || matchReview?.supplementalImpact;
+      if (!finalReviewAvailable(currentImpact) ||
+          (finalReviewRequest && samePublicationView(finalReviewRequest.owner))) return;
+      const request={owner:publicationViewSnapshot(),epoch:dispatchReviewEpoch,revision:decisionRevision};
+      finalReviewRequest=request;
+      const read=validationReadSnapshot(request.owner);
+      const current=()=>finalReviewRequest===request && samePublicationView(request.owner) &&
+        request.epoch===dispatchReviewEpoch && request.revision===decisionRevision;
+      renderFinalReviewButton(currentImpact);
+      try {
+        const response=await api('/api/lineuparr/dispatcharr/supplemental-impact', {
+          method:'POST',headers:{'Content-Type':'application/json'},body:'{}'
+        });
+        if (!current()) return;
+        const result=acceptSupplementalImpact(response,request.owner,read);
+        if (matchReview) matchReview.supplementalImpact=result;
+        if (workflowRemote.dispatch) workflowRemote.dispatch.supplementalImpact=result;
+        renderSupplementalImpact(result,request.owner);
+        renderGuidedWorkflow();
+        // Also reconcile the cached card list when the exact proof was reused.
+        if (['checking-queue','queued','preparing','running','idle','complete'].includes(result?.state)) scheduleValidationPoll();
+      } catch(error) {
+        if (current()) showMessage(`Final check could not be started: ${error.message}`,true);
+      } finally {
+        if (finalReviewRequest===request) {
+          finalReviewRequest=null;
+          if (samePublicationView(request.owner)) renderFinalReviewButton(supplementalImpactResult || matchReview?.supplementalImpact);
+        }
+      }
+    }
     function renderSupplementalImpact(result, owner = publicationViewSnapshot()) {
       result = result || {state:'unknown',rows:[]};
       if (!samePublicationView(owner)) return;
       const status=document.getElementById('supplemental-impact-status'); if (!status) return;
       // Generic renders may still carry the old page's impact after workflow ingress.
       if (samePublicationView(matchReviewImpactOwner) && supplementalImpactResult && !pendingDecisions.size) result = supplementalImpactResult;
-      const active=['queued','preparing','running'].includes(result.state);
-      const failed = !['queued','preparing','running','idle','complete'].includes(result.state);
+      const active=['checking-queue','queued','preparing','running'].includes(result.state);
+      const failed = !['checking-queue','queued','preparing','running','waiting-cards','idle','complete'].includes(result.state);
       const facts=reviewQueueFacts();
       const token=ownsReviewProgress(reviewProgress) ? reviewProgress : null;
       const writes=pendingDecisions.size>0 || hasUncertainMatchActions();
@@ -1643,28 +1765,72 @@
       let text='';
       let loading=false;
       if (result.state==='refresh-required' || matchReview?.reviewStatus==='refresh-required') text='Refresh streams to rebuild the current review.';
+      else if (result.state==='waiting-cards' && !facts.zero) text='Review remaining proposals before the final check.';
+      else if (['check-needed','waiting-cards','idle'].includes(result.state) && facts.zero) text='No proposals left to Confirm or Deny. Run Final check when you’re ready.';
+      else if (result.state==='check-needed') text='Review any remaining proposals before the final check.';
       else if (failed || !facts.valid) text='Saved-choice validation is unavailable. Reload review to retry.';
       else if (!writes && facts.empty && token && !token.error) {
         loading=true; text=token.phase==='results' ? 'Loading review results…' : 'Loading review proposals…';
       } else if (!writes && facts.zero && active && !token?.error) {
-        loading=true; text={queued:'Waiting to check saved choices…',preparing:'Preparing review checks…',running:'Checking saved choices…'}[result.state];
+        loading=true; text={'checking-queue':'Checking for remaining proposals…',queued:'Waiting to check saved choices…',preparing:'Preparing review checks…',running:'Checking saved choices…'}[result.state];
       } else if (!writes && token?.error) text='Review results could not be loaded. Reload review or use Load more to retry.';
+      else if (!writes && facts.zero && ['idle','complete'].includes(result.state) && result.unresolved)
+        text='No proposals left to Confirm or Deny. Review checks found unresolved matching differences. See Review check findings below. Your saved choices are unchanged.';
       if (progress) progress.hidden=!loading;
       if (status.textContent!==text) status.textContent=text;
       renderReviewBoundaryStatus(result);
+      renderFinalReviewButton(result);
       const reload = document.getElementById('match-reload');
-      if (reload) reload.hidden = !failed && facts.valid && !token?.error && !(typeof loadMatchReview === 'function' && loadMatchReview.failed);
+      if (reload) reload.hidden = (!failed || result.state==='check-needed') && facts.valid && !token?.error && !(typeof loadMatchReview === 'function' && loadMatchReview.failed);
+      const report=document.getElementById('supplemental-impact-findings');
+      const summary=document.getElementById('supplemental-impact-summary');
       const container=document.getElementById('supplemental-impact-results');container.replaceChildren();
+      const coverageReport=document.getElementById('supplemental-impact-coverage');
+      const coverageSummary=document.getElementById('supplemental-coverage-summary');
+      const coverageResults=document.getElementById('supplemental-coverage-results');
+      coverageResults?.replaceChildren();
+      let findings=0, coverageCount=0;
       for (const row of result.rows || []) {
         const problems = [];
         for (const [label, values] of [['Missing match',row.missed],['Saved confirmation conflict',row.protectedConflicts],['Same-name conflict',row.sameNameConflicts]]) {
           for (const value of values || []) problems.push(`${label}: “${typeof value === 'string' ? value : value.name}”`);
         }
+        const coverage = [];
+        if (row.noMatch) coverage.push('No matched stream');
+        if (!Array.isArray(matchReview?.coverage?.missingConfirmations) && row.unavailable?.length) coverage.push(`Unavailable in this inventory (${row.unavailable.join('; ')})`);
         if (problems.length) {
           const text=document.createElement('p');
-          text.textContent=`${row.channelNumber} ${row.channelName}: ${problems.join('; ')}. Saved confirmations are preserved.`;
+          text.textContent=`${row.channelNumber} ${row.channelName}: ${problems.join('; ')}.`;
           container.append(text);
+          findings++;
         }
+        if (coverage.length && coverageResults) {
+          const text=document.createElement('p');
+          text.textContent=`${row.channelNumber} ${row.channelName}: ${coverage.join('; ')}.`;
+          coverageResults.append(text);
+          coverageCount++;
+        }
+      }
+      for (const item of matchReview?.coverage?.missingConfirmations || []) {
+        if (!coverageResults) break;
+        const row=document.createElement('p');
+        row.textContent=`${item.channelNumber || ''} ${item.channelName || item.channelId}: Unavailable in this inventory (${item.name}). `;
+        const remove=document.createElement('button'); remove.type='button'; remove.className='missing-review-remove';
+        remove.textContent='Remove';
+        remove.setAttribute('aria-label',`Remove missing confirmation for ${item.name} on ${item.channelName || item.channelId}`);
+        const blocked=reviewActionBlock('', '', true); remove.disabled=!!blocked; remove.title=blocked;
+        remove.addEventListener('click',()=>clearDecision('',item));
+        row.append(remove); coverageResults.append(row); coverageCount++;
+      }
+      if (coverageReport && coverageSummary) {
+        coverageReport.hidden = !coverageCount;
+        if (!coverageCount) coverageReport.open = false;
+        coverageSummary.textContent = `${result.findingsStale ? 'Previous coverage warnings' : 'Coverage warnings'} (${coverageCount})`;
+      }
+      if (report && summary) {
+        report.hidden = findings === 0;
+        if (!findings) report.open = false;
+        summary.textContent = `${result.findingsStale ? 'Previous review check findings' : 'Review check findings'} (${findings})`;
       }
     }
     function renderReviewBoundaryStatus(result = matchReview?.supplementalImpact) {
@@ -1672,8 +1838,8 @@
       const exportStatus=document.getElementById('export-review-status');
       const notice=document.getElementById('supplemental-publication-notice');
       if (exportStatus) {
-        const active=['queued','preparing','running'].includes(result?.state);
-        const failure=['failed','stale','unknown'].includes(result?.state);
+        const active=['checking-queue','queued','preparing','running'].includes(result?.state);
+        const failure=['failed','stale','unknown','cancelled','check-needed'].includes(result?.state);
         const writes=pendingDecisions.size>0 || hasUncertainMatchActions();
         exportStatus.textContent = writes
           ? (hasUncertainMatchActions()
@@ -1697,7 +1863,7 @@
       const request=++supplementalImpactRequest, epoch=dispatchReviewEpoch, revision=decisionRevision, source=draft?.sourceFingerprint, owner=publicationViewSnapshot();
       validationPollTimer=setTimeout(async()=>{
         const current=()=>request===supplementalImpactRequest && epoch===dispatchReviewEpoch && revision===decisionRevision && source===draft?.sourceFingerprint && samePublicationView(owner);
-        if (!current()) {if (matchReview && ['queued','preparing','running'].includes(matchReview.supplementalImpact?.state)) scheduleValidationPoll();return;}
+        if (!current()) {if (matchReview && ['checking-queue','queued','preparing','running'].includes(matchReview.supplementalImpact?.state)) scheduleValidationPoll();return;}
         const observationRead=validationReadSnapshot(owner);
         try {
           const response=await api('/api/lineuparr/dispatcharr/supplemental-impact');
@@ -1710,12 +1876,15 @@
           if (matchReview) matchReview.supplementalImpact=result;
           const progress=['complete','idle'].includes(result.state) ? beginReviewProgress('results',owner) : null;
           renderSupplementalImpact(result,owner);
-          if (['queued','preparing','running'].includes(result.state)) scheduleValidationPoll();
+          if (['checking-queue','queued','preparing','running'].includes(result.state)) scheduleValidationPoll();
           if (workflowRemote.dispatch) workflowRemote.dispatch.supplementalImpact=result;
           if (['complete','idle'].includes(result.state) && !pendingDecisions.size) {
             const terminalRead=validationReadSnapshot(owner);
             const latest=mergeSupplementalReview(await api(`/api/lineuparr/dispatcharr/review?limit=${matchReviewLimit}`));
             if (!current() || pendingDecisions.size) return;
+            // An open popup owns its displayed alternatives and their tokens.
+            // Do not install an admission window beneath it.
+            if (els.alternativeDialog.hasAttribute('open')) {finishReviewProgress(progress,false);return;}
             if (terminalRead.request < validationAcceptedRead || terminalRead.editRevision !== localEditRevision) { finishReviewProgress(progress,false); renderGuidedWorkflow(); return; }
             if (!reviewQueueFacts(latest).valid || (latest.candidateCount === 0 && latest.candidates.length > 0)) throw new Error('Review queue metadata unavailable. Reload review to retry.');
             // New findings update the union count, never replace/re-sort the
@@ -1725,7 +1894,7 @@
             renderMatchReview();
             await refillResolvedPage();
             finishReviewProgress(progress,true);
-            if (current() && ['queued','preparing','running'].includes(matchReview?.supplementalImpact?.state)) scheduleValidationPoll();
+            if (current() && ['checking-queue','queued','preparing','running'].includes(matchReview?.supplementalImpact?.state)) scheduleValidationPoll();
           }
           renderGuidedWorkflow();
         } catch (error) {if(current()) {
@@ -1998,6 +2167,9 @@
       if (!candidate.origin) channelMeta.append(tier, score);
       channel.append(channelName, channelMeta);
       appendMatchAttribution(channel, candidate);
+      if (candidate.origin && candidate.needsReview && candidate.reviewWarning) {
+        const warning = document.createElement('p'); warning.className = 'warning'; warning.textContent = candidate.reviewWarning; channel.append(warning);
+      }
       const buttons = document.createElement('div'); buttons.className = 'match-buttons';
       const confirmButton = document.createElement('button'); confirmButton.type = 'button'; confirmButton.className = 'confirm-button'; confirmButton.textContent = 'Confirm';
       confirmButton.addEventListener('click', () => decideMatch(candidate.key, 'confirmed'));
@@ -2123,8 +2295,20 @@
           if (result?.saved === true) setOutcome('saved', result);
           else {const error=new Error('Save not yet verified. Check saved state.'); error.uncertain=true; throw error;}
         } catch (error) {
-          if (!error.uncertain) setOutcome('failed', error);
-          else {
+          if (!error.uncertain) {
+            if (error.status === 409 && [
+              'Supplemental proposal is no longer current; reload review',
+              'match candidate is no longer current; reload match review',
+              'review changed; preview affiliate exclusions again',
+            ].includes(error.message)) {
+              // A definite pre-save rejection must not be replayed. Re-admit
+              // the current page only after all queued choices have settled.
+              recoverMatchActions.refreshAdmission = true;
+              error.staleProposal = true;
+              if (matchActionState(key).job === job) matchActionState(key, 'failed', {needsAdmission:true,staleProposal:true});
+            }
+            setOutcome('failed', error);
+          } else {
             if (!current()) {job.retired=true; recoverMatchActions.refreshAdmission=true;}
             matchActionState(key, 'uncertain');
             onUncertain(); renderMatchReview();
@@ -2158,12 +2342,9 @@
     function beginMatchDecision(key) {
       pendingDecisions.add(key);
       decisionRevision++;
-      if (typeof scheduleValidationPoll==='function') scheduleValidationPoll();
+      // An offered or rejected choice does not schedule a server check. Keep
+      // the last observed validation state until a durable save is acknowledged.
       if (typeof clearReviewProgress === 'function') clearReviewProgress();
-      if (typeof matchReview !== 'undefined' && matchReview) {
-        matchReview.supplementalImpact={...matchReview.supplementalImpact,state:'queued'};
-        if (typeof supplementalImpactResult !== 'undefined') supplementalImpactResult=matchReview.supplementalImpact;
-      }
       clearTimeout(matchReconcileTimer);
       workflowRemote.dispatch = null;
       workflowRemote.dispatchReady = false;
@@ -2195,7 +2376,7 @@
                 if (fresh.operationScope === matchReview?.operationScope) {
                   matchReview.decisionTokens={...matchReview.decisionTokens,...fresh.decisionTokens};
                   for (const [key, action] of matchActionState.states || []) {
-                    if (action.needsAdmission && fresh.decisionTokens?.[key] && fresh.decisionTokens[key] !== action.operation) matchActionState(key, 'failed', {needsAdmission:false,job:null});
+                    if (action.needsAdmission && fresh.decisionTokens?.[key] && (action.staleProposal || fresh.decisionTokens[key] !== action.operation)) matchActionState(key, 'failed', {needsAdmission:false,staleProposal:false,job:null});
                   }
                   setDispatchControls();
                 }
@@ -2211,6 +2392,11 @@
       if (proposalOwner && matchActionState(key).job?.proposalOwner !== proposalOwner) return;
       pendingDecisions.delete(key);
       decisionRevision++;
+      if (saved && epoch === dispatchReviewEpoch && matchReview) {
+        matchReview.supplementalImpact={...matchReview.supplementalImpact,state:'checking-queue'};
+        if (typeof supplementalImpactResult !== 'undefined') supplementalImpactResult=matchReview.supplementalImpact;
+        if (typeof scheduleValidationPoll==='function') scheduleValidationPoll();
+      }
       // Epoch changes cancel unsent choices but must not strand global controls
       // or leave the current view claiming those choices are still saving.
       renderMatchReview();
@@ -2253,7 +2439,7 @@
       const ownsJob = () => matchActionState(key).job?.proposalOwner === proposalOwner;
       const ownsProposal = item => item.key === key && item.reviewDecisionOwner?.id === proposalOwner.id && item.reviewDecisionOwner.source === source && item.reviewDecisionOwner.epoch === decisionEpoch;
       const ownsHistory = () => (matchReview?.decisions || []).some(ownsProposal);
-      matchReview.supplementalImpact={...matchReview.supplementalImpact,state:'queued',message:'Saved choices will be validated in the background.'};
+      matchReview.supplementalImpact={...matchReview.supplementalImpact,state:'checking-queue',message:'Saved choices will be validated after remaining cards are cleared.'};
       const optimistic = {key, decision, reviewDecisionOwner:proposalOwner, origin:candidate.origin, targetFeed:candidate.targetFeed, streamFeeds:candidate.streamFeeds, identityConflicts:candidate.identityConflicts, channelId:candidate.channelId, channelNumber:candidate.channelNumber, channelName:candidate.channelName, channelDisplayName:candidate.channelDisplayName, channelCallSign:candidate.channelCallSign, streamName:candidate.alias, streamNames:candidate.streamNames, m3uAccountIds:candidate.m3uAccountIds, constituents:candidate.constituents, streamCount:candidate.streamCount, score:candidate.maximumScore};
       beginMatchDecision(key);
       matchReview = {
@@ -2299,7 +2485,8 @@
           const currentTarget = source === draft.sourceFingerprint && matchReview.reviewStatus === 'current' && draft.channels.some(c => c.id === candidate.channelId && c.included);
           if (decisionEpoch === dispatchReviewEpoch || currentTarget) {
             const restored = matchReview.candidates.find(ownsProposal) || candidate;
-            restored.saveError = `${error.cancelled ? error.transmitted ? 'Earlier save outcome unavailable' : 'Cancelled before sending' : error.uncertain ? 'Save uncertain' : 'Save not acknowledged'}: ${error.message}. Retry or reload to check saved state.`;
+            restored.saveError = error.staleProposal ? 'Choice not saved: this proposal changed. Reloading the current review.' :
+              `${error.cancelled ? error.transmitted ? 'Earlier save outcome unavailable' : 'Cancelled before sending' : error.uncertain ? 'Save uncertain' : 'Save not acknowledged'}: ${error.message}. Retry or reload to check saved state.`;
             restored.alternatives = (restored.alternatives || []).filter(a => draft.channels.some(c => c.id === a.channelId && c.included));
             const nextIndex = matchReview.candidates.findIndex(c => (order.get(c.key) ?? Infinity) > order.get(key));
             if (!matchReview.candidates.some(ownsProposal)) matchReview.candidates.splice(nextIndex < 0 ? matchReview.candidates.length : nextIndex, 0, restored);
@@ -2309,7 +2496,9 @@
           }
           renderMatchReview();
         }
-        showMessage(error.cancelled && error.transmitted ? `Earlier save outcome unavailable for ${candidate.alias}. Check the current saved state.` : `Save not acknowledged for ${candidate.alias}: ${error.message}. Retry the restored item or reload to check the current review.`, true);
+        showMessage(error.staleProposal ? `Choice not saved for ${candidate.alias}: the proposal changed. Review the current card before confirming again.` :
+          error.cancelled && error.transmitted ? `Earlier save outcome unavailable for ${candidate.alias}. Check the current saved state.` :
+          `Save not acknowledged for ${candidate.alias}: ${error.message}. Retry the restored item or reload to check the current review.`, true);
       } finally {
         await finishMatchDecision(key, decisionEpoch, saved, proposalOwner);
       }
@@ -2404,30 +2593,61 @@
       else els.alternativeDialog.removeAttribute('open');
     }
 
-    async function clearDecision(key) {
+    async function clearDecision(key, missing = null) {
       const blocked = reviewActionBlock('', '', true);
       if (blocked) { showMessage(blocked); return; }
-      let saved = false;
-      showMessage('Undoing match review…');
-      ++dispatchReviewEpoch;
+      const owner=publicationViewSnapshot();
+      const epoch=++dispatchReviewEpoch;
+      decisionRevision++;
+      clearTimeout(matchReconcileTimer);
+      showMessage(missing ? 'Removing missing confirmation…' : 'Undoing match review…');
       if (typeof clearReviewProgress === 'function') clearReviewProgress();
       dispatchBusy = true; setDispatchControls(); renderGuidedWorkflow();
+      const current=()=>samePublicationView(owner) && epoch===dispatchReviewEpoch;
       try {
-        await api('/api/lineuparr/dispatcharr/decision', {
-          method:'DELETE', headers:{'Content-Type':'application/json'}, body:JSON.stringify({key})
+        const result=await api('/api/lineuparr/dispatcharr/decision', {
+          method:'DELETE', headers:{'Content-Type':'application/json'}, body:JSON.stringify(missing ? {missing:{channelId:missing.channelId,name:missing.name,proof:missing.proof}} : {key})
         });
-        saved = true;
-        matchActionState(key, 'saved');
-        await reloadDraft();
-        showMessage('Match review undone.');
-      } catch (error) { showMessage(saved ? `Match review undone. Could not update the draft: ${error.message}` : `Undo ${error.uncertain ? 'not acknowledged' : 'failed'}: ${error.message}`, true); }
-      finally {
-        ++dispatchReviewEpoch;
-        workflowRemote.dispatch = null;
-        workflowRemote.dispatchReady = false;
-        dispatchBusy = false; setDispatchControls(); renderGuidedWorkflow();
+        if (!current()) return;
+        if (result?.saved !== true) throw new Error('Undo was not acknowledged');
+        if (missing && matchReview?.coverage) {
+          matchReview.coverage={...matchReview.coverage,missingConfirmations:matchReview.coverage.missingConfirmations.filter(item=>item.proof!==missing.proof)};
+        }
+        const removed=missing ? null : (matchReview?.decisions || []).find(row=>row.key===key);
+        if (removed) {
+          matchReview.decisions=matchReview.decisions.filter(row=>row.key!==key);
+          if (removed.decision==='confirmed') matchReview.confirmedCount=Math.max(0,matchReview.confirmedCount-1);
+          if (removed.decision==='denied') matchReview.deniedCount=Math.max(0,matchReview.deniedCount-1);
+        }
+        undoReviewPending=true;
+        if (matchReview) matchReview.supplementalImpact=acceptSupplementalImpact({
+          ...matchReview.supplementalImpact,state:'check-needed',findingsStale:true
+        },owner);
+        showMessage(missing ? 'Missing confirmation removed.' : 'Match review undone.');
+      } catch (error) {
+        if (current()) showMessage(`${missing ? 'Removal' : 'Undo'} ${error.uncertain ? 'not acknowledged' : 'failed'}: ${error.message}`,true);
+      } finally {
+        if (current()) {
+          decisionRevision++;
+          workflowRemote.dispatch = null;
+          workflowRemote.dispatchReady = false;
+          dispatchBusy = false;
+          renderMatchReview(); setDispatchControls(); renderGuidedWorkflow();
+          // The next Undo waits only for its DELETE acknowledgement, not for
+          // draft/review reads. Consecutive replies share one cached refresh.
+          matchReconcileTimer=setTimeout(async()=>{
+            const revision=decisionRevision;
+            try {await reloadDraft(epoch,revision);}
+            catch(error) {if(current() && revision===decisionRevision) showMessage(`Could not reload the draft: ${error.message}`,true);}
+            if (!current() || revision!==decisionRevision || pendingDecisions.size || dispatchBusy) return;
+            if (await loadMatchReview(false,false)) {
+              if (!current() || revision!==decisionRevision) return;
+              undoReviewPending=false;
+              renderMatchReview();
+            }
+          },350);
+        }
       }
-      await loadMatchReview();
     }
 
     function setDispatchControls() {
@@ -2436,16 +2656,17 @@
       els.dispatchUser.disabled = dispatchBusy || !passwordAuth;
       els.dispatchPassword.disabled = dispatchBusy || !passwordAuth;
       els.dispatchAPIKey.disabled = dispatchBusy || passwordAuth;
-      for (const control of document.querySelectorAll('.match-buttons button, .decision-row button, .match-load-more, .match-dialog button')) {
+      for (const control of document.querySelectorAll('.match-buttons button, .decision-row button, .match-load-more, .match-dialog button, .missing-review-remove')) {
         const key = control.closest('[data-key]')?.dataset.key;
         const decision = control.classList.contains('confirm-button') ? 'confirmed' : control.classList.contains('deny-button') ? 'denied' : '';
         const recovery = control.hasAttribute('data-receipt-recovery');
         const close = control.id === 'match-alternative-close';
-        const blocked = close ? '' : recovery ? (recoverMatchActions.pending ? 'Checking saved state…' : '') : reviewActionBlock(key, decision, !!control.closest('.decision-row, .match-load-more'));
+        const blocked = close ? '' : recovery ? (recoverMatchActions.pending ? 'Checking saved state…' : '') : reviewActionBlock(key, decision, !!control.closest('.decision-row, .match-load-more, .missing-review-remove'));
         control.disabled = !!blocked; control.title = blocked;
       }
       for (const control of [els.dispatchSave, els.dispatchRefresh, els.dispatchDisconnect]) { const blocked = reviewActionBlock('', '', true); control.disabled = !!blocked; control.title = blocked; }
       els.exportOpen.disabled = publishing || saving || pendingChannelSaves > 0 || pendingDecisions.size > 0 || builderResetPending || hasUncertainMatchActions();
+      if (typeof renderFinalReviewButton==='function') renderFinalReviewButton(matchReview?.supplementalImpact);
       for (const id of ['builder-reset', 'builder-reset-undo']) { const control = document.getElementById(id); if (control) { const blocked = reviewActionBlock('', '', true); control.disabled = !!blocked || saving || !draft; control.title = blocked || (saving ? 'Wait for changes to save.' : ''); } }
     }
 
@@ -2861,53 +3082,13 @@
     }
 
     function descriptiveChannelName(channel) {
-      const callSign = String(channel.callSign || '').trim();
-      const rejected = new Set([callSign, channel.stationId, channel.placementId, channel.number,
-        `${channel.number || ''} ${callSign}`].map(value => String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, '')).filter(Boolean));
-      const valid = value => {
-        value=String(value||'').trim();
-        return value && !rejected.has(value.toLowerCase().replace(/[^a-z0-9]+/g,'')) && !/^\d+$/.test(value);
-      };
-      // Match review_display.go: eligible exact-station supplemental descriptors
-      // first, then a single current service family, then current source name.
-      for (const evidence of channel.supplementalEvidence || [])
-        if (evidence.rootStationId===channel.stationId && valid(evidence.value)) return String(evidence.value).trim();
-      const families=new Set((channel.serviceEvidence||[]).filter(e=>e.rootStationId===channel.stationId && e.serviceFamily && e.sourceId && e.sourceRowId && e.sourceRevision && (channel.aliasEvidence||[]).some(a=>a.value===e.value && (a.sources||[]).includes(e.sourceId))).map(e=>e.serviceFamily));
-      if (families.size===1 && valid([...families][0])) return [...families][0];
-      if (valid(channel.name) && !String(channel.nameSource||'').toLowerCase().startsWith('dispatcharr') && !equivalentChannelNames(channel.name,callSign)) return String(channel.name).trim();
-      let best='',score=0;
-      for (const alias of channel.aliasEvidence||[]) {
-        const methods=(alias.methods||[]).join(' ').toLowerCase();
-        const sources=(alias.sources||[]).map(v=>String(v).trim().toLowerCase());
-        if (/historical|position id|event callsign/.test(methods) || !valid(alias.value) || String(alias.value).toLowerCase()===callSign.toLowerCase()) continue;
-        const external=sources.some(source=>source&&source!=='gracenote'&&!source.startsWith('dispatcharr'));
-        if (!external && !/affiliate/.test(methods)) continue;
-        let weight=external?1:0;
-        if (/exact/.test(methods)&&/station id/.test(methods)) weight=3;
-        if ((channel.serviceEvidence||[]).some(e=>e.rootStationId===channel.stationId&&e.value===alias.value&&e.bindingKind==='station-id-catalog-v1')) weight=3;
-        if (weight>score) {best=String(alias.value).trim();score=weight;}
-      }
-      if (best) return best;
-      return valid(channel.affiliate)?String(channel.affiliate).trim():String(channel.name||'').trim();
+      return String(channel.defaultExportName || channel.name || channel.callSign || channel.number || '').trim();
     }
     window.lineuparrDescriptiveChannelName = descriptiveChannelName;
 
-    function verifiedChannelRegion(channel) {
-      const regions = new Set((channel.serviceEvidence || []).filter(evidence =>
-        evidence.rootStationId === channel.stationId && evidence.serviceFamily && evidence.sourceId && evidence.sourceRowId && evidence.sourceRevision &&
-        (channel.aliasEvidence || []).some(alias => alias.value === evidence.value && (alias.sources || []).includes(evidence.sourceId))
-      ).map(evidence => String(evidence.feed || '').toLowerCase()).filter(region => ['east','west','pacific'].includes(region)));
-      return regions.size === 1 ? [...regions][0] : '';
-    }
-
     function canonicalChannelDisplayName(channel) {
       const callSign = String(channel.callSign || '').trim();
-      const name = descriptiveChannelName(channel) || callSign || String(channel.name || '').trim() || String(channel.number || '').trim();
-      const region = verifiedChannelRegion(channel);
-      let friendly = name;
-      if (region === 'east') friendly = friendly.replace(/\s+(?:[-–—]\s*East|\(East\))\s*$/i, '').trim();
-      if (region === 'west' && !/\b(east|west|eastern|western|pacific)\b/i.test(friendly)) friendly = `${friendly} West`;
-      if (region === 'pacific' && !/\b(pacific|west|western)\b/i.test(friendly)) friendly = `${friendly} Pacific`;
+      const friendly = String(channel.effectiveExportName || descriptiveChannelName(channel)).trim();
       return callSign && !equivalentChannelNames(callSign, friendly) ? `${friendly} (${callSign})` : friendly;
     }
 
@@ -2920,7 +3101,7 @@
         if (visibility === 'included' && !channel.included) return false;
         if (visibility === 'excluded' && channel.included) return false;
         if (!query) return true;
-        return [channel.number, channel.name, channel.callSign, channel.affiliate, ...(channel.aliases || [])].join(' ').toLowerCase().includes(query);
+        return [channel.number, channel.name, channel.customName, channel.effectiveExportName, channel.callSign, channel.affiliate, ...(channel.aliases || [])].join(' ').toLowerCase().includes(query);
       });
       visible.sort(channelSortComparator(els.sortOrder.value));
       return visible;
@@ -2986,6 +3167,44 @@
 	  if (channel.needsCategoryReview) badges.append(badge(`Needs category review · priority ${channel.categoryPriority}`, 'unresolved'));
       for (const source of channel.matchedSources || []) if (source !== 'gracenote') badges.append(badge(sourceLabel(source)));
       copy.append(name, meta, badges);
+      const customizeName = document.createElement('div'); customizeName.className = 'channel-custom-name';
+      const nameInput = document.createElement('input'); nameInput.type = 'text';
+      const suggestedName = descriptiveChannelName(channel);
+      const savedName = channel.customName || '';
+      nameInput.maxLength = 255; nameInput.value = savedName || suggestedName;
+      nameInput.title = 'The displayed default is used in new lineup exports unless you save a different name. Run Preview Stream Match before applying a lineup with new names: new names can change matches and do not rename existing Dispatcharr channels.';
+
+      nameInput.setAttribute('aria-label', `Custom lineup name for ${channel.callSign || channel.name}`);
+      const saveName = document.createElement('button'); saveName.type = 'button'; saveName.textContent = 'Save name';
+      const resetName = document.createElement('button'); resetName.type = 'button'; resetName.textContent = 'Reset name';
+      const refreshNameActions = () => {
+        const value = nameInput.value.trim();
+        const unchanged = savedName ? value === savedName : !value || value === suggestedName;
+        saveName.disabled = saving || pendingChannelSaves > 0 || channel.customNameShared || unchanged;
+        resetName.disabled = saving || pendingChannelSaves > 0 || !channel.customName;
+      };
+      refreshNameActions();
+      nameInput.disabled = saving || pendingChannelSaves > 0 || !!channel.customNameShared;
+      nameInput.addEventListener('input', refreshNameActions);
+      const submitName = async (value, button) => {
+        if (saving || pendingChannelSaves > 0) return;
+        nameInput.disabled = true; saveName.disabled = true; resetName.disabled = true;
+        await saveChannel(channel, {customName: value}, button);
+      };
+      nameInput.addEventListener('keydown', event => {
+        if (event.key === 'Enter' && !saveName.disabled) {
+          event.preventDefault(); void submitName(nameInput.value, saveName);
+        }
+      });
+      saveName.addEventListener('click', () => submitName(nameInput.value, saveName));
+      resetName.addEventListener('click', () => submitName('', resetName));
+      customizeName.append(nameInput, saveName, resetName);
+      if (channel.customNameShared || channel.customNameConflict) {
+        const warning = document.createElement('span'); warning.className = 'name-conflict';
+        warning.textContent = channel.customNameShared ? 'Shared channel name and group. Resolve the duplicate before renaming.' : 'Saved name conflicts with another channel; export uses the default name.';
+        customizeName.append(warning);
+      }
+      copy.append(customizeName);
       const actions = document.createElement('div'); actions.className = 'channel-actions';
       const categoryInput = document.createElement('select'); categoryInput.className = 'category-input'; categoryInput.setAttribute('aria-label', `Category for ${channel.name}`); categoryInput.disabled = saving;
       for (const category of categories()) categoryInput.add(new Option(category, category, category === channel.category, category === channel.category));
@@ -3154,16 +3373,25 @@
       pendingChannelSaves++;
       control.disabled = true; renderSummary();
       try {
-        const saved = await api('/api/lineuparr/channel', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({channelId: channel.id, ...patch}) });
+        const saved = await api('/api/lineuparr/channel', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({channelId: channel.id, ...('customName' in patch ? {sourceFingerprint: editOwner.sourceFingerprint, customNameIdentity: {stationId:channel.stationId || '', placementId:channel.placementId || '', number:channel.number || '', callSign:channel.callSign || ''}} : {}), ...patch}) });
         if (!samePublicationView(editOwner)) return false;
         if ('category' in patch) { channel.categoryReview = saved.categoryReview; channel.categorySource = 'user'; channel.categoryPriority = 1; channel.needsCategoryReview = false; renderCategoryOptions(); }
         if ('included' in patch) { localExportChanges.add('included'); await loadMatchReview(false, false); if (!samePublicationView(editOwner)) return false; }
         if ('category' in patch) localExportChanges.add('categories');
+        if ('customName' in patch) {
+          channel.customName = saved.customName || '';
+          localExportChanges.add('aliases');
+        }
+        if ('customName' in patch || 'category' in patch || 'included' in patch) {
+          try { await reloadDraft(); } catch (_) { /* Save succeeded; the next refresh will reconcile display names. */ }
+          if (!samePublicationView(editOwner)) return false;
+        }
         workflowProgress.customizationSignature = '';
         renderGuidedWorkflow();
         refreshExportSummary();
         scheduleWorkflowRefresh(0);
-        showMessage('Saved.'); setTimeout(() => { if (samePublicationView(editOwner) && els.message.textContent === 'Saved.') showMessage(''); }, 1300);
+        if ('customName' in patch) showMessage('Name saved. Generate the lineup again and run Preview Stream Match before applying it in LineupARR. A new name can change matches or create a new Dispatcharr channel.');
+        else { showMessage('Saved.'); setTimeout(() => { if (samePublicationView(editOwner) && els.message.textContent === 'Saved.') showMessage(''); }, 1300); }
         return true;
       } catch (error) {
         if (!samePublicationView(editOwner)) return false;
@@ -3373,7 +3601,7 @@
           if (epoch !== dispatchReviewEpoch || revision !== decisionRevision || !samePublicationView(owner)) return;
           if (review) review.supplementalImpact=acceptSupplementalImpact(review.supplementalImpact,owner,observationRead);
           workflowRemote.dispatch = review;
-          if (['queued','preparing','running'].includes(review?.supplementalImpact?.state)) scheduleValidationPoll();
+          if (['checking-queue','queued','preparing','running'].includes(review?.supplementalImpact?.state)) scheduleValidationPoll();
           workflowRemote.dispatchReady = !!workflowRemote.dispatch;
           await reconcileWorkflowReview(review,owner,observationRead);
           renderSupplementalImpact(review?.supplementalImpact,owner);
@@ -3406,7 +3634,7 @@
         {step:3, panel:document.getElementById('tmdb-category-panel'), ready:workflowRemote.tmdb !== undefined && workflowProgress !== null, complete:workflowProgress.tmdbDisposition === 'complete' || tmdbSkipped, skipped:tmdbSkipped},
         {step:4, panel:document.getElementById('category-review-panel'), ready:true, complete:reviewPending === 0, count:reviewPending},
         {step:5, panel:document.querySelector('.builder-panel'), ready:true, complete:!!workflowProgress.customizationSignature && workflowProgress.customizationSignature === draft.customizationSignature},
-        {step:6, panel:document.getElementById('dispatch-panel'), ready:!!workflowRemote.dispatchReady, complete:!!workflowRemote.dispatchConfig?.configured && !dispatchBusy && pendingDecisions.size === 0 && !hasUncertainMatchActions() && !dispatchConnectionError && workflowRemote.dispatch?.reviewStatus === 'current' && workflowRemote.dispatch?.candidateCount === 0 && Array.isArray(workflowRemote.dispatch?.candidates) && workflowRemote.dispatch.candidates.length === 0 && !(typeof ownsReviewProgress === 'function' && ownsReviewProgress()) && (!workflowRemote.dispatch?.supplemental || workflowRemote.dispatch.supplementalMerged || workflowRemote.dispatch.supplemental.candidateCount === 0) && workflowRemote.dispatch?.supplemental?.complete !== false && (['idle','complete'].includes(supplementalImpact.state) && !supplementalImpact.unresolved)}
+        {step:6, panel:document.getElementById('dispatch-panel'), ready:!!workflowRemote.dispatchReady, complete:!!workflowRemote.dispatchConfig?.configured && !dispatchBusy && pendingDecisions.size === 0 && !hasUncertainMatchActions() && !dispatchConnectionError && workflowRemote.dispatch?.reviewStatus === 'current' && workflowRemote.dispatch?.candidateCount === 0 && Array.isArray(workflowRemote.dispatch?.candidates) && workflowRemote.dispatch.candidates.length === 0 && !(typeof ownsReviewProgress === 'function' && ownsReviewProgress()) && (!workflowRemote.dispatch?.supplemental || workflowRemote.dispatch.supplementalMerged || workflowRemote.dispatch.supplemental.candidateCount === 0) && workflowRemote.dispatch?.supplemental?.complete !== false && (supplementalImpact.state==='complete' && !supplementalImpact.unresolved && !supplementalImpact.findingsStale)}
       ].filter(state => state.panel);
     }
 
@@ -3616,7 +3844,7 @@
         renderPublishedSnapshot();
         await refreshPublishedLinks(observedPublication,publicationTransitionRevision);
         if (!samePublicationView(operation.owner) || activePublishOperation!==operation) return;
-        const validation=['queued','preparing','running'].includes(matchReview?.supplementalImpact?.state);
+        const validation=['checking-queue','queued','preparing','running'].includes(matchReview?.supplementalImpact?.state);
         showMessage(validation ? 'Lineup generated. Review checks are still running; additional matches may appear.' : 'Lineup file generated. Its URLs now serve this saved version.'+(draft.supplementalMessage?` ${draft.supplementalMessage}`:''));
       } catch(error) {
         if (samePublicationView(operation.owner) && activePublishOperation===operation) {
@@ -3739,6 +3967,7 @@
     document.getElementById('builder-reset').addEventListener('click', () => resetBuilder());
     document.getElementById('builder-reset-undo').addEventListener('click', () => resetBuilder(true));
     document.getElementById('match-reload').addEventListener('click',()=>loadMatchReview(false,true,matchReviewLimit,true));
+    document.getElementById('match-final-check').addEventListener('click',runFinalReviewCheck);
     els.dispatchRefresh.addEventListener('click', async () => { if (await loadMatchReview(true)) await reloadDraft(); });
     els.dispatchDisconnect.addEventListener('click', disconnectDispatch);
     loadDispatchConfig();

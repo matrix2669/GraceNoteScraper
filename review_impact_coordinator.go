@@ -23,9 +23,24 @@ func (s *dispatcharrServer) startImpactCoordinator(ctx context.Context) {
 	s.impactStopped = make(chan struct{})
 	go s.coordinateImpact(s.impactContext, s.impactSignal, s.impactStopped)
 }
-func (s *dispatcharrServer) signalImpact()  { s.requestImpact(false) }
-func (s *dispatcharrServer) recoverImpact() { s.requestImpact(true) }
-func (s *dispatcharrServer) requestImpact(recovery bool) {
+func (s *dispatcharrServer) signalImpact()         { s.requestImpact(false, false) }
+func (s *dispatcharrServer) signalDecisionImpact() { s.requestImpact(false, true) }
+func (s *dispatcharrServer) recoverImpact()        { s.requestImpact(true, true) }
+
+// Undo already changed the durable choice. Discard obsolete validation work
+// without starting another comparison; a later Confirm/Deny or explicit check
+// can claim the next run.
+func (s *dispatcharrServer) deferImpactAfterUndo() {
+	s.impactMu.Lock()
+	defer s.impactMu.Unlock()
+	s.impactDirty++
+	s.impactLifecycle = "check-needed"
+	if s.impact != nil && s.impact.response.State == "running" && s.impact.cancel != nil {
+		s.impact.cancel()
+	}
+}
+
+func (s *dispatcharrServer) requestImpact(recovery, resumeAfterUndo bool) {
 	// Read owner tokens before the scheduler mutex, preserving save lock order.
 	inputs := s.lineup.reviewInputsRevision()
 	state := s.lineup.builder.ReviewStateToken()
@@ -34,13 +49,16 @@ func (s *dispatcharrServer) requestImpact(recovery bool) {
 	s.reviewMu.RLock()
 	snapshot := snapshotIdentity(s.snapshot)
 	s.reviewMu.RUnlock()
-	key := supplementalHash([]any{configurationToken(inputs.config), fmt.Sprintf("%p", inputs.guide), inputs.policy, inputs.index, inputs.tmdb, inputs.choices, state, inventory, snapshot, conn.Fingerprint()})
+	key := supplementalHash([]any{configurationToken(inputs.config), fmt.Sprintf("%p", inputs.guide), inputs.policy, inputs.index, inputs.tmdb, inputs.choices, state, s.lineup.builder.ExportNameToken(), inventory, snapshot, conn.Fingerprint()})
 	s.impactMu.Lock()
 	defer s.impactMu.Unlock()
 	if s.impactSignal == nil || s.impactContext.Err() != nil {
 		return
 	}
-	if !recovery && s.impactRequestedKey == key {
+	if s.impactLifecycle == "check-needed" && !resumeAfterUndo {
+		return
+	}
+	if !recovery && s.impactLifecycle != "check-needed" && s.impactRequestedKey == key {
 		return
 	}
 	s.impactRequestedKey = key
@@ -116,11 +134,25 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 			}
 		}
 		s.impactMu.Lock()
+		gateRevision := s.impactDirty
+		s.impactMu.Unlock()
+		if !s.finalCheckQueueClear(ctx, gateRevision) {
+			continue
+		}
+		s.impactMu.Lock()
+		if s.impactLifecycle == "check-needed" || s.impactDirty != gateRevision {
+			s.impactMu.Unlock()
+			continue
+		}
 		revision := s.impactDirty
 		s.impactLifecycle = "preparing"
 		s.impactMu.Unlock()
 		s.validateCanonicalNames(ctx)
 		for attempt := 0; attempt < 2; attempt++ {
+			// The canonical pass can itself expose new actionable cards.
+			if !s.finalCheckQueueClear(ctx, revision) {
+				break
+			}
 			// Primary refresh owns its own flag. Background preparation never
 			// reserves refreshMu, so a slow draft cannot reject a user Refresh.
 
@@ -131,9 +163,11 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 			_ = json.Unmarshal(recorder.Body.Bytes(), &prepared)
 			s.impactMu.Lock()
 			job := s.impact
-			if s.impactDirty == revision {
-				s.impactLifecycle = ""
+			if s.impactDirty != revision {
+				s.impactMu.Unlock()
+				break
 			}
+			s.impactLifecycle = ""
 			if recorder.Code >= 400 {
 				state := "failed"
 				if recorder.Code == 409 {
@@ -172,6 +206,32 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 	}
 }
 
+// The displayed page is only a prefix. Check the total over the captured
+// review, fence saves/Undo/refresh, and leave validation dormant while any
+// actionable cards remain. An ordinary GET still cannot enqueue a check.
+func (s *dispatcharrServer) finalCheckQueueClear(ctx context.Context, revision uint64) bool {
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/review?limit=1", nil).WithContext(ctx)
+	build, ok := s.buildReviewMode(w, r, false, true)
+	s.impactMu.Lock()
+	defer s.impactMu.Unlock()
+	if s.impactDirty != revision || s.impactLifecycle == "check-needed" || ctx.Err() != nil {
+		return false
+	}
+	switch {
+	case !ok && w.Code != http.StatusConflict:
+		s.impactLifecycle = "failed"
+	case !ok || s.impactRefreshes != 0 || build.response.ReviewStatus != "current" || !build.response.Supplemental.Complete:
+		s.impactLifecycle = "refresh-required"
+	case build.response.CandidateCount != 0:
+		s.impactLifecycle = "waiting-cards"
+	default:
+		s.impactLifecycle = "preparing"
+		return true
+	}
+	return false
+}
+
 // Observe successful mutating handlers once they have released their own locks.
 // A read/status/refill/export GET cannot schedule validation.
 type reviewMutationResponse struct {
@@ -191,7 +251,9 @@ func (w *reviewMutationResponse) Write(data []byte) (int, error) {
 }
 func (s *dispatcharrServer) observeReviewMutations(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet || r.Method == http.MethodHead || !strings.HasPrefix(r.URL.Path, "/api/") {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead ||
+			(r.Method == http.MethodDelete && r.URL.Path == "/api/lineuparr/dispatcharr/decision") ||
+			!strings.HasPrefix(r.URL.Path, "/api/") {
 			next.ServeHTTP(w, r)
 			return
 		}

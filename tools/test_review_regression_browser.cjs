@@ -13,7 +13,7 @@ if(!process.env.REVIEW_REGRESSION_URL){
   const code=part('    async function api(','    let builderResetBackup')+part('    async function loadMatchReview(','    function showConfirmedMatches(')+part('    let draftRequest = 0;','    function renderAll(');
   await page.evaluate(({code,fixture})=>{
    window.els={};for(const [key,id]of Object.entries({matchReview:'match-review',matchStreams:'match-streams',matchCandidates:'match-candidates',matchConfirmed:'match-confirmed',matchConfirmedJump:'match-confirmed-jump',matchDenied:'match-denied',matchList:'match-list',dispatchLoading:'dispatch-loading',matchStatus:'match-status',decisionList:'decision-list',decisionHistory:'decision-history',alternativeDialog:'match-alternative-dialog',alternativeList:'match-alternative-list',alternativeTitle:'match-alternative-title',alternativeHelp:'match-alternative-help',exportOpen:'export-open',dispatchURL:'dispatch-url',dispatchAuth:'dispatch-auth',dispatchUser:'dispatch-user',dispatchPassword:'dispatch-password',dispatchAPIKey:'dispatch-api-key',dispatchSave:'dispatch-save',dispatchRefresh:'dispatch-refresh',dispatchDisconnect:'dispatch-disconnect'}))els[key]=document.getElementById(id);
-   Object.assign(window,{draft:fixture.draft,matchReview:fixture.review,dispatchConfig:{configured:true},publishing:false,saving:false,pendingChannelSaves:0,pendingDecisions:new Set(),dispatchBusy:false,decisionRevision:0,dispatchReviewEpoch:0,matchReviewRequest:0,dispatchBusyRequest:0,workflowRemote:{},matchReviewLimit:100,decisionSaveQueue:Promise.resolve(),matchReconcileTimer:null,pendingAlternativeReviews:[],builderResetPending:false});
+   Object.assign(window,{draft:fixture.draft,matchReview:fixture.review,dispatchConfig:{configured:true},dispatchConnectionError:false,publishing:false,saving:false,pendingChannelSaves:0,pendingDecisions:new Set(),dispatchBusy:false,decisionRevision:0,dispatchReviewEpoch:0,matchReviewRequest:0,dispatchBusyRequest:0,workflowRemote:{},matchReviewLimit:100,decisionSaveQueue:Promise.resolve(),matchReconcileTimer:null,pendingAlternativeReviews:[],builderResetPending:false});
    for(const name of ['renderGuidedWorkflow','scheduleWorkflowRefresh','renderAll','refreshResetRecovery'])window[name]=()=>{};
    window.messages=[];window.showMessage=(text,error)=>messages.push({text,error});window.emptyMessage=text=>{const p=document.createElement('p');p.textContent=text;return p};
    const realFetch=window.fetch.bind(window);window.fetch=async(path,options)=>{
@@ -49,8 +49,7 @@ if(!process.env.REVIEW_REGRESSION_URL){
   assert.equal(await page.evaluate(()=>matchReview.deniedCount),1);
   assert.equal(await page.evaluate(()=>matchReview.candidateCount),0);
   await page.evaluate(async()=>{const old=matchActionState(explicit.key).operation;const saved=matchReview.decisions.find(d=>d.decision==='denied');await clearDecision(saved.key);const r=await fetch('/api/lineuparr/dispatcharr/decision',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:explicit.key,operation:old,decision:'denied'})});if(r.status!==409)throw Error('delayed retry undid Undo');});
-  assert.equal(await page.evaluate(()=>matchReview.deniedCount),0);
-  assert.equal(await page.evaluate(()=>matchReview.candidateCount),1);
+  await page.waitForFunction(()=>matchReview.deniedCount===0&&matchReview.candidateCount===1);
   assert.deepEqual(errors,[]);
   console.log('Real browser→HTTP regression passed: readable current target, concise exact alias, no provenance clutter, validated400 rollback, retry/group counts, lost-ack receipt, Undo and delayed-token fence.');
  }finally{await browser.close()}})().catch(e=>{console.error(e);process.exitCode=1});

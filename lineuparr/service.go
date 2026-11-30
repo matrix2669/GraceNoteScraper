@@ -534,8 +534,18 @@ func (s *Service) CompleteCustomization(fingerprint, signature string, completed
 }
 
 func (s *Service) UpdateChannel(fingerprint, channelID string, update ChannelUpdate) error {
-	if update.Included == nil && update.Category == nil {
-		return errors.New("included or category is required")
+	if update.Included == nil && update.Category == nil && update.CustomName == nil {
+		return errors.New("included, category or custom name is required")
+	}
+	if update.CustomName != nil {
+		name, err := cleanCustomChannelName(*update.CustomName)
+		if err != nil {
+			return err
+		}
+		update.CustomName = &name
+		if name != "" && (update.CustomNameIdentity == nil || update.CustomNameIdentity.StationID == "" || update.CustomNameIdentity.Number == "") {
+			return errors.New("a verified station and channel number are required for a custom name")
+		}
 	}
 	if update.Category != nil {
 		category := cleanCategory(*update.Category)
@@ -804,11 +814,15 @@ func applyAliasSuppressions(channel *DraftChannel, suppressed []string) {
 	channel.SuppressedAliasEvidence = removed
 }
 
+// NormalizeStationPlacement supplies the editor's station, number and callsign
+// comparison values without changing their underlying provider identifiers.
+func NormalizeStationPlacement(stationID, number, callSign string) (string, string, string) {
+	return strings.TrimSpace(stationID), strings.TrimSpace(number), cleanText(callSign)
+}
+
 func normalizeInput(input InputChannel) InputChannel {
-	input.StationID = strings.TrimSpace(input.StationID)
+	input.StationID, input.Number, input.CallSign = NormalizeStationPlacement(input.StationID, input.Number, input.CallSign)
 	input.PlacementID = strings.TrimSpace(input.PlacementID)
-	input.Number = strings.TrimSpace(input.Number)
-	input.CallSign = cleanText(input.CallSign)
 	input.Affiliate = cleanText(input.Affiliate)
 	if input.Key == "" {
 		input.Key = input.PlacementID

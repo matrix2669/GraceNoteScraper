@@ -15,10 +15,11 @@ type dispatcharrCoverageChannel struct {
 	Number string `json:"number"`
 }
 type dispatcharrCoverage struct {
-	Status      string                       `json:"status"`
-	Message     string                       `json:"message"`
-	TargetCount int                          `json:"targetCount"`
-	Unmatched   []dispatcharrCoverageChannel `json:"unmatched"`
+	Status               string                       `json:"status"`
+	Message              string                       `json:"message"`
+	TargetCount          int                          `json:"targetCount"`
+	Unmatched            []dispatcharrCoverageChannel `json:"unmatched"`
+	MissingConfirmations []missingReviewConfirmation  `json:"missingConfirmations"`
 }
 
 func streamInventoryDigest(streams []dispatcharr.Stream) string {

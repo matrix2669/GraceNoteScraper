@@ -24,7 +24,7 @@ if(!process.env.REVIEW_HANDLER_URL){
     section('    let draftRequest = 0;', '    function renderAll(');
    await page.evaluate(({code,fixture,hz})=>{
     window.els={};for(const [key,id]of Object.entries({matchReview:'match-review',matchStreams:'match-streams',matchCandidates:'match-candidates',matchConfirmed:'match-confirmed',matchConfirmedJump:'match-confirmed-jump',matchDenied:'match-denied',matchList:'match-list',dispatchLoading:'dispatch-loading',matchStatus:'match-status',decisionList:'decision-list',decisionHistory:'decision-history',alternativeDialog:'match-alternative-dialog',alternativeList:'match-alternative-list',alternativeTitle:'match-alternative-title',alternativeHelp:'match-alternative-help',exportOpen:'export-open',dispatchURL:'dispatch-url',dispatchAuth:'dispatch-auth',dispatchUser:'dispatch-user',dispatchPassword:'dispatch-password',dispatchAPIKey:'dispatch-api-key',dispatchSave:'dispatch-save',dispatchRefresh:'dispatch-refresh',dispatchDisconnect:'dispatch-disconnect'}))els[key]=document.getElementById(id);
-    Object.assign(window,{draft:fixture.draft,matchReview:fixture.review,dispatchConfig:{configured:true},publishing:false,saving:false,pendingChannelSaves:0,pendingDecisions:new Set(),dispatchBusy:false,decisionRevision:0,dispatchReviewEpoch:0,matchReviewRequest:0,dispatchBusyRequest:0,workflowRemote:{},matchReviewLimit:100,decisionSaveQueue:Promise.resolve(),matchReconcileTimer:null,pendingAlternativeReviews:[],builderResetPending:false,localExportChanges:new Set()});
+    Object.assign(window,{draft:fixture.draft,matchReview:fixture.review,dispatchConfig:{configured:true},dispatchConnectionError:false,publishing:false,saving:false,pendingChannelSaves:0,pendingDecisions:new Set(),dispatchBusy:false,decisionRevision:0,dispatchReviewEpoch:0,matchReviewRequest:0,dispatchBusyRequest:0,workflowRemote:{},matchReviewLimit:100,decisionSaveQueue:Promise.resolve(),matchReconcileTimer:null,pendingAlternativeReviews:[],builderResetPending:false,localExportChanges:new Set()});
     for(const name of ['renderGuidedWorkflow','scheduleWorkflowRefresh','renderAll','refreshResetRecovery'])window[name]=()=>{};
     window.messages=[];window.showMessage=(text,error)=>messages.push({text,error});window.emptyMessage=text=>{const p=document.createElement('p');p.textContent=text;return p};
     window.receipt={hz,accepted:0,posts:0,refills:0,acks:[],clickWork:[],start:performance.now(),lastClick:0,lastAck:0,nextPage:0,maxHeartbeat:0};
@@ -79,6 +79,7 @@ if(!process.env.REVIEW_HANDLER_URL){
      if(matchReview.decisions.some(d=>d.key===undoKey))throw Error('Undo retained group');
      const response=await fetch('/api/lineuparr/dispatcharr/decision',{method:'POST',headers:{'Content-Type':'application/json','X-Builder-Generation':String(draft.resetGeneration||0)},body:JSON.stringify({key:originalKey,operation:originalOperation,decision:'confirmed',tvgIds:[]})});
      if(response.status!==409)throw Error('old token reversed Undo after GET');
+     await loadMatchReview(false,false);
      await decideMatch(originalKey,'denied');
      if(matchActionState(originalKey).state!=='saved')throw Error('fresh choice after Undo failed');
      // A receipt that says not-saved retires the delayed operation, and a

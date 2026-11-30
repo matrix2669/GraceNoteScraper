@@ -35,6 +35,7 @@ type lineuparrServer struct {
 	preparationMu        sync.Mutex
 	preparation          preparedReviewInputs
 	draftMu              sync.Mutex
+	customNameMu         sync.Mutex
 	draftCache           cachedReviewDraft
 	derivedRevision      func() string
 	tmdbEvidenceRevision func() uint64
@@ -321,7 +322,8 @@ func (s *lineuparrServer) handleChannel(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	type requestBody struct {
-		ChannelID string `json:"channelId"`
+		ChannelID         string `json:"channelId"`
+		SourceFingerprint string `json:"sourceFingerprint,omitempty"`
 		lineuparrbuilder.ChannelUpdate
 	}
 	var body requestBody
@@ -329,8 +331,18 @@ func (s *lineuparrServer) handleChannel(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	body.ChannelID = strings.TrimSpace(body.ChannelID)
+	var originalGuide *guide.TVGuide
+	if body.CustomName != nil {
+		s.customNameMu.Lock()
+		defer s.customNameMu.Unlock()
+		originalGuide = s.state.Get()
+	}
 	config, inputs, ok := s.activeInputs(w)
 	if !ok {
+		return
+	}
+	if body.CustomName != nil && body.SourceFingerprint != config.Fingerprint() {
+		http.Error(w, "The active provider changed; reload the builder before saving", http.StatusConflict)
 		return
 	}
 	known := false
@@ -344,21 +356,51 @@ func (s *lineuparrServer) handleChannel(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "channel does not belong to the active lineup", http.StatusNotFound)
 		return
 	}
-	if body.Category != nil {
-		draft, _, _, ready := s.buildDraft(w, r)
+	if body.Category != nil || body.CustomName != nil {
+		draft, draftConfig, _, ready := s.buildDraft(w, r)
 		if !ready {
 			return
 		}
-		for _, channel := range draft.Channels {
-			if channel.ID == body.ChannelID {
-				body.Review = lineuparrbuilder.ReviewCategory(channel, *body.Category)
-				break
+		if draftConfig.Fingerprint() != config.Fingerprint() {
+			http.Error(w, "The active provider changed; reload the builder before saving", http.StatusConflict)
+			return
+		}
+		if body.CustomName != nil {
+			channel := builderChannelIdentity(draft, body.ChannelID)
+			if body.CustomNameIdentity == nil || channel.ID == "" || channel.NameIdentity() != *body.CustomNameIdentity {
+				http.Error(w, "The channel placement changed; reload the builder before renaming", http.StatusConflict)
+				return
+			}
+			if err := lineuparrbuilder.ValidateCustomChannelName(draft, body.ChannelID, *body.CustomName); err != nil {
+				http.Error(w, "Unable to save channel name: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		if body.Category != nil {
+			for _, channel := range draft.Channels {
+				if channel.ID == body.ChannelID {
+					body.Review = lineuparrbuilder.ReviewCategory(channel, *body.Category)
+					break
+				}
 			}
 		}
 	}
+	placementChanged := false
 	current, err := s.store.WhileCurrent(config.Fingerprint(), func() error {
+		if body.CustomName != nil {
+			s.state.mu.RLock()
+			defer s.state.mu.RUnlock()
+			if originalGuide == nil || s.state.guide != originalGuide || s.state.sourceFingerprint != config.Fingerprint() {
+				placementChanged = true
+				return nil
+			}
+		}
 		return s.builder.UpdateChannel(config.Fingerprint(), body.ChannelID, body.ChannelUpdate)
 	})
+	if placementChanged {
+		http.Error(w, "The channel placement changed; reload the builder before renaming", http.StatusConflict)
+		return
+	}
 	if err != nil {
 		http.Error(w, "Unable to save channel choice: "+err.Error(), http.StatusBadRequest)
 		return
@@ -367,7 +409,11 @@ func (s *lineuparrServer) handleChannel(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "The active provider changed; reload the builder before saving", http.StatusConflict)
 		return
 	}
-	writeLineuparrJSON(w, http.StatusOK, map[string]any{"saved": true, "categoryReview": body.Review})
+	result := map[string]any{"saved": true, "categoryReview": body.Review}
+	if body.CustomName != nil {
+		result["customName"] = strings.TrimSpace(*body.CustomName)
+	}
+	writeLineuparrJSON(w, http.StatusOK, result)
 }
 
 func (s *lineuparrServer) handleCategories(w http.ResponseWriter, r *http.Request) {
@@ -597,11 +643,13 @@ func (s *lineuparrServer) handleExport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.customNameMu.Lock()
+	defer s.customNameMu.Unlock()
 	draft, _, _, ok := s.buildDraft(w, r)
 	if !ok {
 		return
 	}
-	export := lineuparrbuilder.ExportFromDraft(draft)
+	export := lineuparrbuilder.ExportCustomizedDraft(draft)
 	data, err := json.MarshalIndent(export, "", "  ")
 	if err != nil {
 		http.Error(w, "Unable to create Lineuparr JSON", http.StatusInternalServerError)
