@@ -15,6 +15,34 @@ const code=part('    const categoryReviewSelection','    function renderCategory
   const stream=document.createElement('div');stream.id='display-stream';document.getElementById('display-stream')?.remove();const candidate={key:'display-row',channelId:ui.id,channelNumber:ui.number,channelName:ui.name,channelCallSign:ui.callSign,channelDisplayName:test.expected,targetFeed:{region:test.targetRegion},alias:'Fixture raw',streamNames:['Fixture raw'],streamCount:1,minimumScore:100,maximumScore:100,reasons:[]};stream.append(renderNames.matchCard(candidate));document.body.append(stream);
   return {name:renderNames.descriptiveChannelName(test.channel),canonical:renderNames.canonicalChannelDisplayName(test.channel),category:document.querySelector('.category-review-channel-link').textContent,editor:editor.querySelector('.channel-name').textContent,nameInput:editor.querySelector('.channel-custom-name input').value,stream:stream.querySelectorAll('.match-name')[1].textContent,unchanged:JSON.stringify(test.channel)===original&&JSON.stringify(ui)===before,images:editor.querySelectorAll('img').length+stream.querySelectorAll('img').length+category.querySelectorAll('img').length};
  },test);assert.equal(result.name,test.expected,test.name);assert.equal(result.canonical,test.canonical,test.name);assert.equal(result.editor,test.canonical,test.name);const callSuffix=` (${test.channel.callSign})`;const editable=test.canonical.endsWith(callSuffix)?test.canonical.slice(0,-callSuffix.length):test.canonical;assert.equal(result.nameInput,editable,test.name+' editable name');assert.ok(result.category.includes(test.canonical),test.name);let target=test.expected;if(test.targetRegion==='east')target=target.replace(/\s+(?:[-–—]\s*East|\(East\))\s*$/i,'').trim();if(test.targetRegion==='west'&&!/\b(east|west|eastern|western|pacific)\b/i.test(target))target+=' West';const call=test.channel.callSign;assert.equal(result.stream,`${test.channel.number} · ${target}${call&&call!==target?' ('+call+')':''}`,test.name);assert.equal(result.images,0,test.name+' escaped text');assert.equal(result.unchanged,true,test.name+' immutable inputs');}
+ // Catalog labels can carry a feed qualifier without structured feed evidence.
+ const eastCases=[
+  {raw:'Discovery - East',expected:'Discovery'},
+  {raw:'truTV (East)',expected:'truTV'},
+  {raw:'Food Network – East',expected:'Food Network'},
+  {raw:'BBC America — East',expected:'BBC America'},
+  {raw:'News East',expected:'News East'},
+  {raw:'East Coast News',expected:'East Coast News'},
+  {raw:'Showtime 2 West',expected:'Showtime 2 West'},
+  {raw:'Discovery - East',override:'Discovery (East)',expected:'Discovery (East)'},
+  {raw:'Discovery - East',regions:['east'],expected:'Discovery'},
+  {raw:'Discovery - East',regions:['west'],expected:'Discovery - East'},
+  {raw:'Discovery - East',regions:['east','west'],expected:'Discovery - East'},
+ ];
+ for (const fixture of eastCases) {
+  const result=await page.evaluate(fixture=>{
+   const {raw,override,regions=[]}=fixture;
+   const aliasEvidence=[{value:raw,sources:['prismcast-network-catalog'],methods:['exact station ID']}];
+   const serviceEvidence=regions.map(feed=>({rootStationId:'56905',serviceFamily:raw,value:raw,sourceId:'prismcast-network-catalog',sourceRowId:'discovery:stationId',sourceRevision:'fixture',feed}));
+   const channel={id:'row-east',stationId:'56905',number:'620',name:'DSCHD',callSign:'DSCHD',included:true,category:'Entertainment',customName:override,aliasEvidence,serviceEvidence};
+   const before=JSON.stringify(channel);
+   const card=renderNames.channelCard(channel);
+   return {input:card.querySelector('.channel-custom-name input').value,heading:card.querySelector('.channel-name').textContent,unchanged:before===JSON.stringify(channel)};
+  },fixture);
+  assert.equal(result.input,fixture.expected,JSON.stringify(fixture));
+  assert.equal(result.heading,`${fixture.expected} (DSCHD)`,JSON.stringify(fixture));
+  assert.equal(result.unchanged,true,'keep draft, aliases, feed evidence and saved choice unchanged');
+ }
  // Use the actual card and CSS in the compact layout at desktop and mobile widths.
  for (const width of [1200, 900, 390]) {
   await page.setViewportSize({width,height:800});
@@ -31,6 +59,6 @@ const code=part('    const categoryReviewSelection','    function renderCategory
  }
  const captured=cases[0];await page.evaluate(test=>{draft.channels=[{...test.channel,needsCategoryReview:true}];renderNames.renderCategoryReview()},captured);await page.getByLabel('Category for 509 My9 (WWOR) (WWORDT)').selectOption('Entertainment');assert.deepEqual(await page.evaluate(()=>getDisplayEdits()),[['26566274','Entertainment']],'category choices keep the actual placement ID');
  for(const probe of ['beforeExit','watchdog']){const r=spawnSync(process.execPath,[__filename],{encoding:'utf8',env:{...process.env,REVIEW_DISPLAY_PROBE:probe},timeout:3000});assert.notEqual(r.status,0);assert.match(r.stderr,/REVIEW_DISPLAY_INCOMPLETE/)}
- complete=true;clearTimeout(watchdog);console.log('REVIEW_DISPLAY_COMPLETE: 23 shared captured509/merged-method/value/provenance/stable-order/descriptor/family/primary/West/Pacific/fallback cases passed actual JS resolver and category/customization/stream renderers; editable full names, single-row controls, immutable identities, escaping and negative completion probes verified');
+ complete=true;clearTimeout(watchdog);console.log('REVIEW_DISPLAY_COMPLETE: 23 shared captured509/merged-method/value/provenance/stable-order/descriptor/family/primary/West/Pacific/fallback cases passed actual JS resolver and category/customization/stream renderers; editable full names, East suffix fixtures, single-row controls, immutable identities, escaping and negative completion probes verified');
  }finally{await browser.close()}})().catch(e=>{failed=true;clearTimeout(watchdog);console.error(e);process.exitCode=1});
 }

@@ -2905,13 +2905,15 @@
         evidence.rootStationId === channel.stationId && evidence.serviceFamily && evidence.sourceId && evidence.sourceRowId && evidence.sourceRevision &&
         (channel.aliasEvidence || []).some(alias => alias.value === evidence.value && (alias.sources || []).includes(evidence.sourceId))
       ).map(evidence => String(evidence.feed || '').toLowerCase()).filter(region => ['east','west','pacific'].includes(region)));
-      return regions.size === 1 ? [...regions][0] : '';
+      return regions.size === 1 ? [...regions][0] : regions.size > 1 ? 'conflicting' : '';
     }
 
     function defaultChannelDisplayName(channel) {
       let friendly = descriptiveChannelName(channel) || String(channel.callSign || '').trim() || String(channel.name || '').trim() || String(channel.number || '').trim();
       const region = verifiedChannelRegion(channel);
-      if (region === 'east') friendly = friendly.replace(/\s+(?:[-–—]\s*East|\(East\))\s*$/i, '').trim();
+      // Some catalog labels carry a delimited East qualifier but no separate feed flag.
+      // Suppress it for display only; leave conflicting or known non-East feeds alone.
+      if (!region || region === 'east') friendly = friendly.replace(/\s+(?:[-–—]\s*East|\(East\))\s*$/i, '').trim();
       if (region === 'west' && !/\b(east|west|eastern|western|pacific)\b/i.test(friendly)) friendly = `${friendly} West`;
       if (region === 'pacific' && !/\b(pacific|west|western)\b/i.test(friendly)) friendly = `${friendly} Pacific`;
       return friendly;
