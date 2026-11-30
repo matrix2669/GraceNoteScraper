@@ -124,7 +124,13 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 			}
 		}
 		s.impactMu.Lock()
-		if s.impactLifecycle == "check-needed" {
+		gateRevision := s.impactDirty
+		s.impactMu.Unlock()
+		if !s.finalCheckQueueClear(ctx, gateRevision) {
+			continue
+		}
+		s.impactMu.Lock()
+		if s.impactLifecycle == "check-needed" || s.impactDirty != gateRevision {
 			s.impactMu.Unlock()
 			continue
 		}
@@ -132,6 +138,10 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 		s.impactLifecycle = "preparing"
 		s.impactMu.Unlock()
 		for attempt := 0; attempt < 2; attempt++ {
+			// The canonical pass can itself expose new actionable cards.
+			if !s.finalCheckQueueClear(ctx, revision) {
+				break
+			}
 			// Primary refresh owns its own flag. Background preparation never
 			// reserves refreshMu, so a slow draft cannot reject a user Refresh.
 
@@ -183,6 +193,32 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 			}
 		}
 	}
+}
+
+// The displayed page is only a prefix. Check the total over the captured
+// review, fence saves/Undo/refresh, and leave validation dormant while any
+// actionable cards remain. An ordinary GET still cannot enqueue a check.
+func (s *dispatcharrServer) finalCheckQueueClear(ctx context.Context, revision uint64) bool {
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/review?limit=1", nil).WithContext(ctx)
+	build, ok := s.buildReviewMode(w, r, false, true)
+	s.impactMu.Lock()
+	defer s.impactMu.Unlock()
+	if s.impactDirty != revision || s.impactLifecycle == "check-needed" || ctx.Err() != nil {
+		return false
+	}
+	switch {
+	case !ok && w.Code != http.StatusConflict:
+		s.impactLifecycle = "failed"
+	case !ok || s.impactRefreshes != 0 || build.response.ReviewStatus != "current" || !build.response.Supplemental.Complete:
+		s.impactLifecycle = "refresh-required"
+	case build.response.CandidateCount != 0:
+		s.impactLifecycle = "waiting-cards"
+	default:
+		s.impactLifecycle = "preparing"
+		return true
+	}
+	return false
 }
 
 // Observe successful mutating handlers once they have released their own locks.

@@ -86,7 +86,15 @@ func (s *lineuparrServer) preparedInputs(w http.ResponseWriter) (appconfig.Confi
 // Coalesce on-demand readers. Saves never take this mutex or wait for a draft.
 // Revisions are checked again before publication; a superseded computation is
 // discarded. Optional remote catalogs retain their existing uncached read path.
+// Only internal eligibility reads install this request-local captured draft reader.
+type capturedReviewDraftKey struct{}
+type capturedReviewDraft func(http.ResponseWriter, *http.Request) (*builder.Draft, appconfig.Config, []builder.InputChannel, bool)
+
 func (s *lineuparrServer) buildDraft(w http.ResponseWriter, r *http.Request) (*builder.Draft, appconfig.Config, []builder.InputChannel, bool) {
+	if read, ok := r.Context().Value(capturedReviewDraftKey{}).(capturedReviewDraft); ok {
+		return read(w, r)
+	}
+
 	s.draftMu.Lock()
 	defer s.draftMu.Unlock()
 	if !s.capturePlacementCollisions(w) {

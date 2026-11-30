@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -57,9 +58,9 @@ func TestFinalReviewCheckAfterMultipleUndos(t *testing.T) {
 	if w := supplementalRequest(t, s, "POST", "/supplemental-impact", map[string]any{}); w.Code != 202 {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	awaitImpact(t, s, "idle")
+	awaitImpact(t, s, "waiting-cards")
 	if calls.Load() != 0 {
-		t.Fatal("empty supplemental choices unnecessarily launched the matcher")
+		t.Fatal("manual final check bypassed remaining cards")
 	}
 }
 
@@ -105,8 +106,80 @@ func TestFinalReviewCheckUndoCancelsWithoutReplacement(t *testing.T) {
 	if w := supplementalRequest(t, s, "POST", "/supplemental-impact", map[string]any{}); w.Code != 202 {
 		t.Fatal(w.Code, w.Body.String())
 	}
+	awaitImpact(t, s, "waiting-cards")
+	if calls.Load() != 1 {
+		t.Fatal("manual final check bypassed the card restored by Undo")
+	}
+}
+
+func TestFinalReviewWaitsForOffPageCards(t *testing.T) {
+	s, _ := supplementalServerFixture(t)
+	var calls atomic.Int32
+	s.impactRunner = func(context.Context, dispatcharr.ImpactRequest) (dispatcharr.ImpactResult, error) {
+		calls.Add(1)
+		return dispatcharr.ImpactResult{}, nil
+	}
+	s.startImpactCoordinator(context.Background())
+	defer s.stopImpactCoordinator()
+	get := func() dispatcharrReviewResponse {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.handleReview(w, httptest.NewRequest("GET", "/review?limit=1", nil))
+		var view dispatcharrReviewResponse
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &view) != nil {
+			t.Fatalf("cached review failed: %d", w.Code)
+		}
+		return view
+	}
+	view := get()
+	if view.CandidateCount < 2 || len(view.ReviewItems) != 1 {
+		t.Fatalf("fixture needs off-page cards, got %d/%d", len(view.ReviewItems), view.CandidateCount)
+	}
+	for view.CandidateCount != 0 {
+		key := view.ReviewItems[0].(map[string]any)["key"].(string)
+		w := supplementalRequest(t, s, "POST", "/decision", map[string]string{"key": key, "operation": view.DecisionTokens[key], "decision": "confirmed"})
+		if w.Code != 200 {
+			t.Fatalf("decision failed: %d %s", w.Code, w.Body.String())
+		}
+		view = get()
+		if view.CandidateCount != 0 {
+			awaitImpact(t, s, "waiting-cards")
+			if calls.Load() != 0 {
+				t.Fatal("scan started while off-page cards remained")
+			}
+		}
+	}
 	awaitImpact(t, s, "complete")
-	if calls.Load() != 2 {
-		t.Fatal("explicit final check should run exactly once")
+	if calls.Load() != 1 {
+		t.Fatalf("final check count = %d", calls.Load())
+	}
+}
+
+func TestFinalReviewEmptyWithoutSupplementalChoicesRequiresProof(t *testing.T) {
+	s, _ := supplementalServerFixture(t)
+	api := s.client.(*fakeDispatcharrAPI)
+	api.streams = []dispatcharr.Stream{{ID: 91, M3UAccountID: 3, Name: "Unrelated Feed", GroupName: "US | Misc"}}
+	w := httptest.NewRecorder()
+	built, ok := s.buildReview(w, httptest.NewRequest("GET", "/review", nil), true)
+	if !ok || built.response.CandidateCount != 0 {
+		t.Fatalf("empty queue fixture failed: %v count=%d", ok, built.response.CandidateCount)
+	}
+	var calls atomic.Int32
+	s.impactRunner = func(context.Context, dispatcharr.ImpactRequest) (dispatcharr.ImpactResult, error) {
+		calls.Add(1)
+		return dispatcharr.ImpactResult{}, nil
+	}
+	s.startImpactCoordinator(context.Background())
+	defer s.stopImpactCoordinator()
+	s.deferImpactAfterUndo()
+	if calls.Load() != 0 || s.impactResponse().State != "check-needed" {
+		t.Fatal("Undo boundary must stay incomplete without starting validation")
+	}
+	if w := supplementalRequest(t, s, "POST", "/supplemental-impact", map[string]any{}); w.Code != 202 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	awaitImpact(t, s, "complete")
+	if calls.Load() != 1 {
+		t.Fatalf("empty queue signed off without one final comparison: %d", calls.Load())
 	}
 }

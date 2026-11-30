@@ -89,7 +89,17 @@ func (s *dispatcharrServer) impactResponse() supplementalImpactResponse {
 	if lifecycle != "" {
 		response.State = lifecycle
 		response.Message = "Validating saved choices in the background. You can continue reviewing or generate the lineup."
-		if lifecycle == "check-needed" {
+		switch lifecycle {
+		case "checking-queue":
+			response.Message = "Checking for remaining review cards before final validation."
+		case "waiting-cards":
+			response.Message = "Review remaining cards before final validation."
+			response.FindingsStale = true
+		case "refresh-required":
+			response.Message = "Refresh streams to rebuild the current review before final validation."
+		case "failed":
+			response.Message = "Could not check the current review queue. Reload review to retry."
+		case "check-needed":
 			response.Message = "Undo saved. Review any remaining cards, or run Final check when no cards remain."
 			response.FindingsStale = true
 		}
@@ -179,10 +189,6 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	var draft *builder.Draft
 	var ok bool
 	if automatic {
-		if configured && len(s.lineup.builder.SupplementalDecisions(config.Fingerprint())) == 0 {
-			writeLineuparrJSON(w, 200, supplementalImpactResponse{State: "idle", Rows: []supplementalImpactRow{}, Message: "No saved name effects require validation."})
-			return
-		}
 		// Reject missing/stale inventory before any draft work. Automatic validation
 		// never enters the ordinary builder's optional-source acquisition path.
 		if !configured || !connected || !s.automaticImpactSnapshotCurrent(snapshot, inputs, config, conn) || snapshot.reviewSources == nil || snapshot.reviewInputs == nil {

@@ -32,7 +32,7 @@ async function main() {
   state.beginMatchDecision('next');
   assert.equal(polls,0);
   await state.finishMatchDecision('next',1,true);
-  assert.equal(state.supplementalImpactResult.state,'queued');
+  assert.equal(state.supplementalImpactResult.state,'checking-queue');
   assert.equal(polls,1);
   state.beginMatchDecision('obsolete');
   await state.finishMatchDecision('obsolete',0,true);

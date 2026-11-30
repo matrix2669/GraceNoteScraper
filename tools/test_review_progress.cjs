@@ -31,8 +31,24 @@ const code=part('    async function loadMatchReview(', '    async function clear
  await page.locator('#export-open').focus();const focus=await page.evaluate(()=>document.activeElement.id);await page.evaluate(()=>{for(const completed of [3,1,2,3])setImpact({state:'running',completed,total:3,rows:[]})});assert.equal(await page.evaluate(()=>document.activeElement.id),focus);assert.equal(await bar.locator('progress').getAttribute('aria-describedby'),'supplemental-impact-status');assert.equal(await bar.locator('progress').getAttribute('aria-label'),'Review checks');assert.equal(await page.getByRole('progressbar',{name:'Review checks'}).count(),1);
  // Real primary and supplemental handlers, with pending acknowledgement separate.
  for(const origin of [undefined,'supplemental'])for(const decision of ['confirmed','denied']){
-  await page.evaluate(origin=>reset([candidate('last',origin)],1,'idle'),origin);await page.locator(`#match-list .${decision==='confirmed'?'confirm':'deny'}-button`).click();await take('decision');assert.equal(await bar.isVisible(),false);assert.equal(await page.locator('#export-open').isDisabled(),true);await respond('decision',{saved:true});await page.waitForFunction(()=>pendingDecisions.size===0);await checkBar('Waiting to check saved choices…');assert.equal(await page.locator('#export-open').isEnabled(),true);assert.equal(await page.locator('dialog[open]').count(),0);await page.evaluate(()=>stopTimers());
+  await page.evaluate(origin=>reset([candidate('last',origin)],1,'idle'),origin);await page.locator(`#match-list .${decision==='confirmed'?'confirm':'deny'}-button`).click();await take('decision');assert.equal(await bar.isVisible(),false);assert.equal(await page.locator('#export-open').isDisabled(),true);await respond('decision',{saved:true});await page.waitForFunction(()=>pendingDecisions.size===0);await checkBar('Checking for remaining proposals…');assert.equal(await page.locator('#export-open').isEnabled(),true);assert.equal(await page.locator('dialog[open]').count(),0);await page.evaluate(()=>stopTimers());
  }
+ // A visible card and off-page cards prevent a scan after an ACK and
+ // prevent the explicit final check control from enabling prematurely.
+ await page.evaluate(()=>reset([candidate('first'),candidate('second')],22,'idle'));
+ await page.locator('#match-list .confirm-button').first().click();await take('decision');
+ await respond('decision',{saved:true});await page.waitForFunction(()=>pendingDecisions.size===0);
+ await take('impact');assert.equal(await bar.isVisible(),false);
+ await respond('impact',{state:'waiting-cards',rows:[]});
+ await page.waitForFunction(()=>matchReview.supplementalImpact.state==='waiting-cards');
+ assert.equal(await step(),false);
+ assert.equal(await page.locator('#match-final-check').isVisible(),false);
+ assert.equal(await page.locator('#match-list .confirm-button').isEnabled(),true);
+ await page.locator('.match-load-more').click();await take('review');
+ assert.equal(await page.evaluate(()=>requests.some(r=>r.path.includes('refresh=true')||r.path.includes('recoverValidation')||r.options?.method==='POST')),false);
+ await respond('review',await model([await page.evaluate(()=>candidate('second'))],21,'waiting-cards'));
+ await page.waitForFunction(()=>!dispatchBusy);assert.equal(await step(),false);
+ await page.evaluate(()=>stopTimers());
  // Ordinary cards and real controls remain available during background checks.
  await page.evaluate(()=>reset([candidate('one'),candidate('two')],2,'running'));assert.equal(await bar.isVisible(),false);assert.equal(await page.locator('#match-list .confirm-button').first().isEnabled(),true);assert.equal(await page.locator('#export-open').isEnabled(),true);
  // Terminal poll, held authoritative read, held refill, then actual cards.
@@ -101,7 +117,7 @@ const code=part('    async function loadMatchReview(', '    async function clear
   await page.evaluate(()=>{pendingDecisions.clear();fixture.invalidateDispatchReview()});assert.equal(await bar.isVisible(),false);
  }
  // A real in-flight local decision owns the page over an older held terminal read.
- await page.evaluate(()=>{reset();fixture.scheduleValidationPoll()});await take('impact');await respond('impact',{state:'complete',rows:[]});await take('review');await page.evaluate(()=>{window.preDecisionRead=requests.splice(requests.findIndex(r=>r.path.includes('/dispatcharr/review')),1)[0];matchReview.candidates=[candidate('new-choice')];matchReview.candidateCount=1;matchReview.decisionTokens['new-choice']='op-new-choice';fixture.renderMatchReview()});await page.locator('#match-list .confirm-button').click();await take('decision');await page.evaluate(()=>preDecisionRead.resolve(review([],0,'complete')));await page.waitForTimeout(20);assert.equal(await page.evaluate(()=>pendingDecisions.size),1);assert.equal(await bar.isVisible(),false);assert.equal(await step(),false);await respond('decision',{saved:true});await page.waitForFunction(()=>pendingDecisions.size===0);await checkBar('Waiting to check saved choices…');await page.evaluate(()=>stopTimers());
+ await page.evaluate(()=>{reset();fixture.scheduleValidationPoll()});await take('impact');await respond('impact',{state:'complete',rows:[]});await take('review');await page.evaluate(()=>{window.preDecisionRead=requests.splice(requests.findIndex(r=>r.path.includes('/dispatcharr/review')),1)[0];matchReview.candidates=[candidate('new-choice')];matchReview.candidateCount=1;matchReview.decisionTokens['new-choice']='op-new-choice';fixture.renderMatchReview()});await page.locator('#match-list .confirm-button').click();await take('decision');await page.evaluate(()=>preDecisionRead.resolve(review([],0,'complete')));await page.waitForTimeout(20);assert.equal(await page.evaluate(()=>pendingDecisions.size),1);assert.equal(await bar.isVisible(),false);assert.equal(await step(),false);await respond('decision',{saved:true});await page.waitForFunction(()=>pendingDecisions.size===0);await checkBar('Checking for remaining proposals…');await page.evaluate(()=>stopTimers());
  // A superseding poll cannot strand an older terminal GET handoff.
  await page.evaluate(()=>{reset();fixture.scheduleValidationPoll()});await take('impact');await respond('impact',{state:'complete',rows:[]});await take('review');
  await page.evaluate(()=>{window.abandoned=requests.splice(requests.findIndex(r=>r.path.includes('/dispatcharr/review')),1)[0];fixture.scheduleValidationPoll()});await take('impact');await respond('impact',{state:'running',rows:[]});await checkBar('Checking saved choices…');await page.evaluate(()=>abandoned.resolve(review([],0,'complete')));await page.waitForTimeout(20);await checkBar('Checking saved choices…');await page.evaluate(()=>stopTimers());
@@ -120,6 +136,10 @@ const code=part('    async function loadMatchReview(', '    async function clear
  // Undo awaits only the write. Two ACKed undos share one cached reload,
  // and the final-check POST belongs solely to the visible explicit button.
  const final=page.locator('#match-final-check');
+ await page.evaluate(()=>reset([],0,'idle'));
+ assert.equal(await step(),false,'no proof is not a complete final check');
+ assert.equal(await final.isVisible(),true);
+
  await page.evaluate(()=>{reset();window.undo=fixture.clearDecision('old-history')});
  assert.equal(await bar.isVisible(),false);
  const acknowledgeUndo=async()=>{await page.waitForFunction(()=>requests.some(r=>r.options?.method==='DELETE'));await page.evaluate(()=>requests.splice(requests.findIndex(r=>r.options?.method==='DELETE'),1)[0].resolve({saved:true}));};
@@ -154,6 +174,25 @@ const code=part('    async function loadMatchReview(', '    async function clear
  assert.equal(await final.isVisible(),false,'off-page cards are not a zero queue');
  await page.evaluate(()=>{reset([],0,'refresh-required')});
  assert.equal(await final.isVisible(),false);
+ await page.evaluate(()=>stopTimers());
+ // Missing confirmations are removable directly from Coverage, by proof, without a scan.
+ const warningDropdown=page.locator('#supplemental-impact-coverage');
+ await page.evaluate(()=>{
+   reset([],0,'complete');
+   matchReview.coverage={missingConfirmations:[{channelId:'channel',channelName:'Fixture',channelNumber:'1',name:'Missing literal',proof:'exact-proof'}]};
+   fixture.renderMatchReview();
+ });
+ await warningDropdown.locator('summary').click();
+ await warningDropdown.getByRole('button',{name:/Remove missing confirmation/}).click();
+ await page.waitForFunction(()=>requests.some(r=>r.options?.method==='DELETE'));
+ assert.deepEqual(await page.evaluate(()=>JSON.parse(requests.find(r=>r.options?.method==='DELETE').options.body)),{missing:{channelId:'channel',name:'Missing literal',proof:'exact-proof'}});
+ await acknowledgeUndo();
+ await page.waitForFunction(()=>!dispatchBusy && matchReview.coverage.missingConfirmations.length===0);
+ assert.equal(await warningDropdown.isVisible(),false);
+ await take('review');
+ assert.equal(await page.evaluate(()=>requests.some(r=>r.path.includes('refresh=true')||r.path.includes('recoverValidation')||r.options?.method==='POST')),false);
+ await respond('review',await model([],0,'check-needed'));
+ await final.waitFor({state:'visible'});
  await page.evaluate(()=>stopTimers());
  // Explicit ownership of finally from a superseded interactive load.
  await page.evaluate(()=>{reset([],1);window.oldLoad=fixture.loadMatchReview(false,true)});await take('review');await page.evaluate(()=>{window.oldLoadRequest=requests.splice(requests.findIndex(r=>r.path.includes('/dispatcharr/review')),1)[0];fixture.invalidateDispatchReview();dispatchBusy=false;matchReview=review();setImpact({state:'running',rows:[]});window.newToken=fixture.beginReviewProgress('results')});await page.evaluate(()=>oldLoadRequest.resolve(review([],0,'complete')));await page.evaluate(()=>oldLoad);await checkBar('Loading review results…');assert.equal(await page.evaluate(()=>fixture.ownsReviewProgress(newToken)),true);
@@ -236,7 +275,7 @@ const code=part('    async function loadMatchReview(', '    async function clear
  // Replacement sources/reset and old load finally cannot mutate a newer presentation.
  for(const change of ['source','reset']){await page.evaluate(()=>reset());await startWorkflow();const discovered=await page.evaluate(()=>review([candidate('obsolete-workflow')],1,'complete'));await respond('review',discovered);await take('review');await page.evaluate(change=>{window.heldRefill=requests.splice(requests.findIndex(r=>r.path.includes('/dispatcharr/review')),1)[0];if(change==='source'){draft={...draft,sourceFingerprint:'B'};fixture.retirePublicationView();fixture.invalidateDispatchReview();draft={...draft,sourceFingerprint:'A'};fixture.retirePublicationView()}else {draft.resetGeneration++;fixture.retirePublicationView()}fixture.invalidateDispatchReview();dispatchBusy=false;matchReview=review();setImpact({state:'running',rows:[]});window.newWorkflowToken=fixture.beginReviewProgress('results')},change);await page.evaluate(()=>heldRefill.resolve(review([candidate('obsolete-workflow')],1,'complete')));await page.evaluate(()=>workflowCall);await checkBar('Loading review results…');assert.equal(await page.locator('#match-list>.match-card').count(),0);assert.equal(await page.evaluate(()=>fixture.ownsReviewProgress(newWorkflowToken)),true);await page.evaluate(()=>fixture.invalidateDispatchReview())}
  // A real local choice while the workflow review is held keeps optimistic/save ownership.
- await page.evaluate(()=>reset([candidate('workflow-choice')],1,'running'));await startWorkflow();await page.locator('#match-list .confirm-button').click();await take('decision');await respond('review',await page.evaluate(()=>review([candidate('obsolete-discovery')],1,'complete')));await page.evaluate(()=>workflowCall);assert.equal(await page.evaluate(()=>pendingDecisions.size),1);assert.equal(await page.locator('#match-list>.match-card').count(),0);assert.equal(await bar.isVisible(),false);await respond('decision',{saved:true});await page.waitForFunction(()=>pendingDecisions.size===0);await checkBar('Waiting to check saved choices…');await page.evaluate(()=>stopTimers());
+ await page.evaluate(()=>reset([candidate('workflow-choice')],1,'running'));await startWorkflow();await page.locator('#match-list .confirm-button').click();await take('decision');await respond('review',await page.evaluate(()=>review([candidate('obsolete-discovery')],1,'complete')));await page.evaluate(()=>workflowCall);assert.equal(await page.evaluate(()=>pendingDecisions.size),1);assert.equal(await page.locator('#match-list>.match-card').count(),0);assert.equal(await bar.isVisible(),false);await respond('decision',{saved:true});await page.waitForFunction(()=>pendingDecisions.size===0);await checkBar('Checking for remaining proposals…');await page.evaluate(()=>stopTimers());
  // Local edits during a workflow-owned refill cannot certify an older zero queue.
  await page.evaluate(()=>reset());await startWorkflow();await respond('review',await page.evaluate(()=>review([candidate('edited-discovery')],1,'complete')));await take('review');await page.evaluate(()=>noteLocalExportEdit());await respond('review',await model([],0,'complete'));await page.evaluate(()=>workflowCall);assert.equal(await step(),false);assert.equal(await bar.isVisible(),false);assert.match(await status.textContent(),/Reload review|Load more/);await page.evaluate(()=>{fixture.invalidateDispatchReview();stopTimers()});
  console.log('WORKFLOW_TERMINAL_HANDOFF_COMPLETE: actual workflow/poll/refill delayed success/failure, zero/proposals, repeats/coalescing/retry, preserved cards, source/reset, real local choice and edit fences passed');

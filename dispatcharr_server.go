@@ -313,16 +313,17 @@ func (s *dispatcharrServer) handleDecision(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var body struct {
-		Key       string   `json:"key"`
-		Operation string   `json:"operation"`
-		Decision  string   `json:"decision,omitempty"`
-		TVGIDs    []string `json:"tvgIds"`
+		Key       string                     `json:"key"`
+		Operation string                     `json:"operation"`
+		Decision  string                     `json:"decision,omitempty"`
+		TVGIDs    []string                   `json:"tvgIds"`
+		Missing   *missingReviewConfirmation `json:"missing,omitempty"`
 	}
 	if !decodeLineuparrRequest(w, r, &body) {
 		return
 	}
 	body.Key = strings.TrimSpace(body.Key)
-	if body.Key == "" {
+	if body.Key == "" && body.Missing == nil {
 		http.Error(w, "match decision key is required", http.StatusBadRequest)
 		return
 	}
@@ -334,6 +335,14 @@ func (s *dispatcharrServer) handleDecision(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	defer s.refreshMu.Unlock()
+	if body.Missing != nil {
+		if r.Method != http.MethodDelete || body.Key != "" {
+			http.Error(w, "A warning removal must use DELETE and cannot undo a group", 400)
+			return
+		}
+		s.removeMissingReviewChoice(w, r, *body.Missing)
+		return
+	}
 	if strings.HasPrefix(body.Key, "supp:") {
 		s.handleSupplementalDecision(w, r, body.Key, body.Operation, strings.ToLower(strings.TrimSpace(body.Decision)))
 		return
@@ -464,6 +473,32 @@ func (s *dispatcharrServer) handleDecision(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *dispatcharrServer) buildReview(w http.ResponseWriter, r *http.Request, force bool) (dispatcharrReviewBuild, bool) {
+	return s.buildReviewMode(w, r, force, false)
+}
+
+// A final-check eligibility read uses the same full queue but never fetches
+// streams, obtains provider data, or replaces decision admissions.
+func (s *dispatcharrServer) buildReviewMode(w http.ResponseWriter, r *http.Request, force, queueOnly bool) (dispatcharrReviewBuild, bool) {
+	var queueSnapshot string
+	if queueOnly {
+		inputs := s.lineup.reviewInputsRevision()
+		state := s.lineup.builder.ReviewStateToken()
+		s.reviewMu.RLock()
+		captured := s.snapshot
+		s.reviewMu.RUnlock()
+		queueSnapshot = snapshotIdentity(captured)
+		dispatch, configured := s.config.Get()
+		if !configured || !s.automaticImpactSnapshotCurrent(captured, inputs, inputs.config, dispatch) || captured.reviewSources == nil || captured.reviewInputs == nil {
+			http.Error(w, "Refresh streams to check the current review queue", http.StatusConflict)
+			return dispatcharrReviewBuild{}, false
+		}
+		read := capturedReviewDraft(func(w http.ResponseWriter, r *http.Request) (*lineuparrbuilder.Draft, appconfig.Config, []lineuparrbuilder.InputChannel, bool) {
+			draft, ok := s.buildCapturedImpactDraft(w, r, captured, inputs.config, inputs, state)
+			return draft, inputs.config, nil, ok
+		})
+		r = r.WithContext(context.WithValue(r.Context(), capturedReviewDraftKey{}, read))
+	}
+
 	// Acquire before reading configuration: credentials deliberately do not form
 	// part of the durable connection fingerprint. A save must not slip between
 	// capturing credentials and reserving the refresh operation.
@@ -503,7 +538,7 @@ func (s *dispatcharrServer) buildReview(w http.ResponseWriter, r *http.Request, 
 	s.reviewMu.RUnlock()
 	// Removing targets can reuse the previous scan. Remember the reduced input
 	// set so a later addition is not silently treated as part of that review.
-	if snapshot.dispatcharrFingerprint == dispatchConfig.Fingerprint() && snapshot.lineupFingerprint == lineupConfig.Fingerprint() && !snapshot.fetchedAt.IsZero() && dispatcharrInputsSubset(channels, snapshot.channels) {
+	if !queueOnly && snapshot.dispatcharrFingerprint == dispatchConfig.Fingerprint() && snapshot.lineupFingerprint == lineupConfig.Fingerprint() && !snapshot.fetchedAt.IsZero() && dispatcharrInputsSubset(channels, snapshot.channels) {
 		previousDigest := snapshot.digest
 		snapshot.channels = channels
 		snapshot.digest = digest
@@ -738,7 +773,23 @@ func (s *dispatcharrServer) buildReview(w http.ResponseWriter, r *http.Request, 
 		g.reviewIdentity = presentReviewIdentity(current[g.ChannelID], g.StreamNames, feeds, codes)
 		response.ReviewItems = append(response.ReviewItems, *g)
 	}
+	if !queueOnly && admitCurrent && snapshot.warning == "" {
+		response.Coverage.MissingConfirmations = missingReviewChoices(draft, snapshot, capturedInventory, stored, s.lineup.builder.SupplementalDecisions(lineupConfig.Fingerprint()))
+	}
 	response.CandidateCount = len(response.ReviewItems)
+	if queueOnly {
+		if !s.saveWhileCurrent(dispatchConfig, lineupConfig, func() error {
+			return s.commitAdmittedDecision(reviewAdmission{inputs: admissionInputs}, func() error {
+				return s.lineup.builder.WhileReviewState(reviewState, func() error {
+					return s.whileAdmissionSnapshot(reviewAdmission{snapshot: queueSnapshot, inventory: capturedInventory}, r.Context().Err)
+				})
+			})
+		}, w) {
+			return dispatcharrReviewBuild{}, false
+		}
+		return dispatcharrReviewBuild{response: response}, true
+	}
+
 	response.CandidateStreamCount += supplemental.CandidateStreamCount
 	response.ConfirmedCount += supplemental.ConfirmedCount
 	response.DeniedCount += supplemental.DeniedCount
