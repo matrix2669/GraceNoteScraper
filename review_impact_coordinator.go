@@ -119,8 +119,11 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 		revision := s.impactDirty
 		s.impactLifecycle = "preparing"
 		s.impactMu.Unlock()
-		s.runCanonicalQueuePhase(ctx, revision)
-		for attempt := 0; attempt < 2; attempt++ {
+		namePhase := s.runCanonicalQueuePhase(ctx, revision)
+		if !namePhase.allowsSupplemental() {
+			s.settleCanonicalQueuePhase(revision, namePhase)
+		}
+		for attempt := 0; namePhase.allowsSupplemental() && attempt < 2; attempt++ {
 			// Primary refresh owns its own flag. Background preparation never
 			// reserves refreshMu, so a slow draft cannot reject a user Refresh.
 

@@ -104,7 +104,9 @@ func TestCanonicalQueueGenerationSupersession(t *testing.T) {
 				wantStarts = 1
 				queue.setCanonicalQueueFixtureHooks(supersede, nil, func() { count.projected.Add(1) })
 			}
-			s.runCanonicalQueuePhase(ctx, revision)
+			if outcome := s.runCanonicalQueuePhase(ctx, revision); outcome != canonicalPhaseSuperseded {
+				t.Fatalf("got canonical outcome %s", outcome)
+			}
 			t.Logf("inventory=%d primary=%d full-union=%d canonical=%d supplemental=%d", api.streamCalls, count.primary.Load(), count.projected.Load(), count.canonical.Load(), count.supplemental.Load())
 			if supersessions != 1 || count.canonical.Load() != wantStarts || count.supplemental.Load() != 0 || snapshotIdentity(s.snapshot) != before {
 				t.Fatal("superseded work crossed the generation fence")
