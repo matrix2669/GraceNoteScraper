@@ -147,6 +147,21 @@ const code=part('    async function loadMatchReview(', '    async function clear
  assert.deepEqual(await page.locator('#match-list>.match-card').evaluateAll(cards=>cards.map(card=>card.dataset.key)),['preparing-keep']);
  assert.equal(await page.evaluate(()=>Object.hasOwn(matchReview.decisionTokens,'preparing-revoked')),false);
  await page.evaluate(()=>stopTimers());
+ // Rotating the entire visible page during preparation must load its
+ // replacement, not leave actionable proposals hidden until terminal status.
+ await page.evaluate(()=>reset([candidate('old-first','supplemental'),candidate('old-second','supplemental')],2,'running'));
+ await startWorkflow();
+ const rotatingPrefix=await page.evaluate(()=>({...review([candidate('new-first','supplemental')],2,'preparing'),operationScope:'scope-rotated'}));
+ await respond('review',rotatingPrefix);
+ await take('review');
+ assert.equal(await page.evaluate(()=>requests.filter(r=>r.path.includes('/dispatcharr/review')).length),1);
+ assert.match(await page.evaluate(()=>requests.find(r=>r.path.includes('/dispatcharr/review')).path),/\?limit=100$/);
+ await respond('review',await page.evaluate(()=>({...review([candidate('new-first','supplemental'),candidate('new-second','supplemental')],2,'preparing'),operationScope:'scope-rotated'})));
+ await page.evaluate(()=>workflowCall);
+ assert.deepEqual(await page.locator('#match-list>.match-card').evaluateAll(cards=>cards.map(card=>card.dataset.key)),['new-first','new-second']);
+ assert.equal(await page.evaluate(()=>requests.some(r=>r.options?.method==='POST')),false);
+ assert.equal(await step(),false);
+ await page.evaluate(()=>stopTimers());
  // Authoritative terminal zero reconciles without another fetch; old status cannot revive it.
  for(const older of ['success','failure']){await page.evaluate(()=>{reset();fixture.scheduleValidationPoll()});await take('impact');await page.evaluate(()=>{window.heldStatus=requests.splice(requests.findIndex(r=>r.path.endsWith('/supplemental-impact')),1)[0]});await startWorkflow();await respond('review',await model([],0,'complete'));await page.evaluate(()=>workflowCall);assert.equal(await step(),true);assert.equal(await bar.isVisible(),false);await page.evaluate(older=>older==='success'?heldStatus.resolve({state:'running',rows:[]}):heldStatus.reject(Error('Old status unavailable')),older);await page.waitForTimeout(20);assert.equal(await step(),true);assert.equal(await bar.isVisible(),false);assert.equal(await page.evaluate(()=>requests.length),0)}
  // Failed/skipped workflow refills expose recovery; terminal repeats preserve it until explicit retry.

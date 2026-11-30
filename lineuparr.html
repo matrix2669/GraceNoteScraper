@@ -1654,6 +1654,10 @@
         if (facts.valid && !(latest.candidateCount === 0 && latest.candidates.length)) {
           updateReviewQueue(latest);
           renderMatchReview();
+          // A low-limit workflow read can rotate every visible offer without
+          // supplying any of their new payloads. Fetch the current cached page
+          // once if actionable proposals remain, not another validation or scan.
+          await refillResolvedPage();
         }
         return;
       }
