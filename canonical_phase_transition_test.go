@@ -56,7 +56,7 @@ func TestCanonicalPhaseSupersededByWorkflowDoesNotStartSupplemental(t *testing.T
 				t.Fatal("canonical worker did not attempt publication")
 			}
 
-			awaitImpact(t, s, "stale")
+			awaitCanonicalPhaseState(t, s, "stale")
 			s.reviewMu.RLock()
 			proof := s.canonical
 			s.reviewMu.RUnlock()
@@ -68,11 +68,31 @@ func TestCanonicalPhaseSupersededByWorkflowDoesNotStartSupplemental(t *testing.T
 			if w.Code != http.StatusAccepted {
 				t.Fatalf("Final check: %d %s", w.Code, w.Body.String())
 			}
-			awaitImpact(t, s, "waiting-cards")
+			awaitCanonicalPhaseState(t, s, "waiting-cards")
 			view, ok := s.buildReview(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/review", nil), false)
 			if !ok || view.response.CandidateCount != 1 || counter.canonical.Load() != 2 || counter.supplemental.Load() != 0 {
 				t.Fatalf("explicit retry lost a canonical offer: cards=%d canonical=%d supplemental=%d", view.response.CandidateCount, counter.canonical.Load(), counter.supplemental.Load())
 			}
 		})
+	}
+}
+
+// These schedules invoke the real consumer twice under the race detector.
+func awaitCanonicalPhaseState(t *testing.T, s *dispatcharrServer, want string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		got := s.impactResponse().State
+		if got == want {
+			return
+		}
+		switch got {
+		case "complete", "failed", "stale", "refresh-required", "waiting-cards":
+			t.Fatalf("expected canonical phase status %s, got terminal status %s", want, got)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected canonical phase status %s, last status %s", want, got)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
