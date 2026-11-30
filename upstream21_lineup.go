@@ -169,15 +169,24 @@ func selectedRawPositions(in []guide.LineupPosition, allowed map[string]bool) []
 }
 func prepareRawLineupLogos(g *guide.TVGuide, baseURL string) {
 	byStation := make(map[string]string)
+	_, logoAware := any(guide.LineupPosition{}).(interface{ DirectStationLogo() string })
 	for _, c := range g.Channels {
-		if c.IconURL != "" {
+		if logoAware || c.IconURL != "" {
 			byStation[c.ID] = c.IconURL
 		}
 	}
 	for i := range g.Lineup {
 		p := &g.Lineup[i]
-		if icon := byStation[p.StationID]; icon != "" {
+		// A logo-aware station reader can represent a deliberate blank
+		// as well as a validated direct URL. Without it keep legacy behavior.
+		if icon, exists := byStation[p.StationID]; exists && (icon != "" || logoAware) {
 			p.LogoURL = icon
+		}
+		if station, ok := any(p).(interface{ DirectStationLogo() string }); ok {
+			if direct := station.DirectStationLogo(); direct != "" {
+				p.LogoURL = direct
+				continue
+			}
 		}
 		if baseURL != "" && p.LogoURL != "" {
 			proxy := strings.TrimRight(baseURL, "/") + "/img?url="
