@@ -5,19 +5,21 @@ process.on('beforeExit',()=>{if(!complete&&!failed){console.error('REVIEW_PROGRE
 if(process.env.REVIEW_PROGRESS_PROBE==='beforeExit'){}else if(process.env.REVIEW_PROGRESS_PROBE==='watchdog'){setInterval(()=>{},1000)}else{
 const {chromium}=require('playwright');const html=fs.readFileSync('lineuparr.html','utf8');
 const part=(a,b)=>{const i=html.indexOf(a),j=html.indexOf(b,i);assert.ok(i>=0&&j>i,a);return html.slice(i,j)};
-const code=part('    async function loadMatchReview(', '    async function clearDecision(')+part('    async function clearDecision(', '    function setDispatchControls(')+part('    function setDispatchControls(', '    function showConfirmedMatches(')+part('    function invalidateDispatchReview(', '    async function loadDispatchConfig(')+part('    async function loadWorkflowStatus()', '    function renderGuidedWorkflow()')+part("    document.getElementById('match-reload').addEventListener(", "    els.dispatchRefresh.addEventListener(");
+const code=part('    async function loadMatchReview(', '    async function clearDecision(')+part('    async function clearDecision(', '    function setDispatchControls(')+part('    function setDispatchControls(', '    function showConfirmedMatches(')+part('    function invalidateDispatchReview(', '    async function loadDispatchConfig(')+part('    async function loadWorkflowStatus()', '    function renderGuidedWorkflow()')+part("    document.getElementById('match-reload').addEventListener(", "    els.dispatchRefresh.addEventListener(") +
+ part('    let draftRequest =','    function renderAll(').replace('async function reloadDraft(', 'async function productionDraftReload(') +
+ part('    let matchInputSignature =','    function renderSummary(');
 (async()=>{const browser=await chromium.launch({headless:true,channel:process.env.PLAYWRIGHT_CHANNEL||undefined});try{
  const page=await browser.newPage();await page.route('**/*',r=>r.abort());page.on('pageerror',e=>{throw e});await page.setContent(html.replace(/<script>[\s\S]*?<\/script>/g,''));
  await page.evaluate(code=>{
  window.els={};for(const [key,id]of Object.entries({matchReview:'match-review',matchStreams:'match-streams',matchCandidates:'match-candidates',matchConfirmed:'match-confirmed',matchConfirmedJump:'match-confirmed-jump',matchDenied:'match-denied',matchList:'match-list',dispatchLoading:'dispatch-loading',matchStatus:'match-status',decisionList:'decision-list',decisionHistory:'decision-history',alternativeDialog:'match-alternative-dialog',alternativeList:'match-alternative-list',alternativeTitle:'match-alternative-title',alternativeHelp:'match-alternative-help',exportOpen:'export-open',dispatchURL:'dispatch-url',dispatchAuth:'dispatch-auth',dispatchUser:'dispatch-user',dispatchPassword:'dispatch-password',dispatchAPIKey:'dispatch-api-key',dispatchSave:'dispatch-save',dispatchRefresh:'dispatch-refresh',dispatchDisconnect:'dispatch-disconnect'}))els[key]=document.getElementById(id);
  Object.assign(window,{draft:{sourceFingerprint:'A',resetGeneration:0,channels:[{id:'channel',included:true}]},dispatchConfig:{configured:true},publishing:false,saving:false,pendingChannelSaves:0,pendingDecisions:new Set(),dispatchBusy:false,dispatchConnectionError:false,decisionRevision:0,dispatchReviewEpoch:0,matchReviewRequest:0,dispatchBusyRequest:0,workflowRemote:{dispatchConfig:{configured:true}},workflowProgress:{},workflowRefreshing:false,matchReviewLimit:100,decisionSaveQueue:Promise.resolve(),matchReconcileTimer:null,pendingAlternativeReviews:[],builderResetPending:false,localExportChanges:new Set(),messages:[],requests:[]});
  for(const name of ['renderGuidedWorkflow','scheduleWorkflowRefresh','renderSummary'])window[name]=()=>{};
- window.draftReloads=[];window.reloadDraft=async(...args)=>{draftReloads.push(args);return true};window.showMessage=(text,error)=>messages.push({text,error});window.emptyMessage=text=>{const p=document.createElement('p');p.textContent=text;return p};
+ window.draftReloads=[];window.reloadDraft=async(...args)=>{draftReloads.push(args);return window.realDraftEnabled ? productionDraftReload(...args) : true};window.refreshResetRecovery=async()=>{};window.renderAll=(_,reconcile)=>invalidateChangedMatchInputs(reconcile);window.showMessage=(text,error)=>messages.push({text,error});window.emptyMessage=text=>{const p=document.createElement('p');p.textContent=text;return p};
  window.api=(path,options)=>new Promise((resolve,reject)=>requests.push({path,options,resolve,reject}));window.optionalAPI=async(path,options)=>{try{return await api(path,options)}catch{return null}};
  window.candidate=(key,origin)=>({key,origin,channelId:'channel',reviewKind:origin?'inclusion':'qualified',alias:key,streamNames:[key],streamCount:1,minimumScore:100,maximumScore:100,channelNumber:'1',channelName:'Fixture',reasons:[],alternatives:[]});
  window.review=(candidates=[],count=candidates.length,state='running')=>({operationScope:'scope',decisionTokens:Object.fromEntries(candidates.map(c=>[c.key,'op-'+c.key])),reviewStatus:'current',streamCount:10,candidateCount:count,candidateStreamCount:count,confirmedCount:0,deniedCount:0,candidates,decisions:[],supplemental:{complete:true,candidateCount:0,candidates:[]},supplementalMerged:true,supplementalImpact:{state,rows:[],unresolved:false}});
  window.matchReview=review();
- (0,eval)(code+`\nwindow.fixture={clearDecision,renderMatchReview,renderSupplementalImpact,loadMatchReview,refillResolvedPage,scheduleValidationPoll,loadWorkflowStatus,workflowStates,invalidateDispatchReview,retirePublicationView,publicationViewSnapshot,validationReadSnapshot,acceptSupplementalImpact,beginReviewProgress,finishReviewProgress,ownsReviewProgress,clearReviewProgress};window.setImpact=result=>{const accepted=acceptSupplementalImpact(result);matchReview.supplementalImpact=accepted;workflowRemote.dispatch=matchReview;workflowRemote.dispatchReady=true;renderSupplementalImpact(accepted);};window.stopTimers=()=>{clearTimeout(validationPollTimer);clearTimeout(matchReconcileTimer)};`);
+ (0,eval)(code+`\nwindow.fixture={clearDecision,renderMatchReview,renderSupplementalImpact,loadMatchReview,refillResolvedPage,scheduleValidationPoll,loadWorkflowStatus,workflowStates,invalidateDispatchReview,retirePublicationView,publicationViewSnapshot,validationReadSnapshot,acceptSupplementalImpact,beginReviewProgress,finishReviewProgress,ownsReviewProgress,clearReviewProgress};window.setImpact=result=>{const accepted=acceptSupplementalImpact(result);matchReview.supplementalImpact=accepted;workflowRemote.dispatch=matchReview;workflowRemote.dispatchReady=true;renderSupplementalImpact(accepted);};window.stopTimers=()=>{clearTimeout(validationPollTimer);clearTimeout(matchReconcileTimer)};window.stopValidationPoll=()=>clearTimeout(validationPollTimer);window.beginDraftReconcile=()=>{matchInputSignature=null;invalidateChangedMatchInputs();window.realDraftEnabled=true;};`);
  window.reset=(candidates=[],count=candidates.length,state='running')=>{stopTimers();fixture.retirePublicationView();fixture.invalidateDispatchReview();pendingDecisions.clear();matchActionState.states?.clear();dispatchBusy=false;workflowRefreshing=false;matchReview=review(candidates,count,state);workflowRemote.dispatch=matchReview;workflowRemote.dispatchReady=true;setImpact(matchReview.supplementalImpact);fixture.renderMatchReview()};
  reset();
  },code);
@@ -196,6 +198,66 @@ const code=part('    async function loadMatchReview(', '    async function clear
  assert.equal(await page.evaluate(()=>draftReloads.at(-1)[2]),false,'Remove draft refresh must not trigger a second immediate workflow read');
  await respond('review',await model([],0,'check-needed'));
  await final.waitFor({state:'visible'});
+ await page.evaluate(()=>stopTimers());
+ // A post-write draft can differ even when a cached scan still owns the
+ // offers. Do not clear the page or cancel its own reselection on that signal.
+ for (const write of ['undo','deny']) {
+   await page.evaluate(write=>{
+     const cards=[candidate('already-visible')];
+     if(write==='deny') cards.push(candidate('first-denied'),candidate('second-denied'));
+     reset(cards,cards.length,'check-needed');
+     draft={...draft,channels:[{id:'channel',included:true,name:'Before',number:'1'}]};
+     beginDraftReconcile();
+     if(write==='undo') void fixture.clearDecision('just-reviewed');
+   },write);
+   if(write==='undo') await acknowledgeUndo();
+   else {
+     for(const key of ['first-denied','second-denied']) {
+       await page.locator(`#match-list [data-key="${key}"] .deny-button`).click();
+       await take('decision');
+       await respond('decision',{saved:true});
+     }
+     await page.waitForFunction(()=>pendingDecisions.size===0);
+     await page.evaluate(()=>stopValidationPoll());
+   }
+   await page.waitForFunction(()=>requests.some(r=>r.path.endsWith('/lineuparr/draft')));
+   await page.evaluate(()=>{
+     const index=requests.findIndex(r=>r.path.endsWith('/lineuparr/draft'));
+     requests.splice(index,1)[0].resolve({...draft,channels:[{id:'channel',included:true,name:'After',number:'1'}]});
+   });
+   await page.waitForFunction(()=>draft.channels[0].name==='After');
+   assert.equal(await page.locator('#match-list>.match-card').count(),1,'cached review in flight must retain the previous cards');
+   await take('review');
+   assert.equal(await page.evaluate(()=>requests.some(r=>r.path.includes('refresh=true')||r.options?.method==='POST')),false);
+   const restored=await page.evaluate(()=>review([candidate('already-visible'),candidate('restored')],2,'check-needed'));
+   await respond('review',restored);
+   await page.waitForFunction(()=>document.querySelectorAll('#match-list>.match-card').length===2);
+   await page.evaluate(()=>{window.realDraftEnabled=false;stopTimers()});
+ }
+ // A normal draft update still invalidates stale offers without relying on
+ // a decision reconciliation, including when an independent input changes.
+ await page.evaluate(()=>{
+   reset([candidate('old-offer')],1,'idle');
+   beginDraftReconcile();
+   draft={...draft,channels:[{id:'channel',included:true,name:'Independent edit',number:'1'}]};
+   invalidateChangedMatchInputs();
+   window.realDraftEnabled=false;stopTimers();
+ });
+ assert.equal(await page.locator('#match-list>.match-card').count(),0);
+ assert.match(await page.locator('#match-list').textContent(),/review is not current/i);
+ // A server-side waiting queue cannot be mistaken for a completed empty page.
+ await page.evaluate(()=>{reset([],0,'idle');fixture.scheduleValidationPoll()});
+ await take('impact'); await respond('impact',{state:'waiting-cards',rows:[]});
+ await take('review');
+ assert.equal(await final.isVisible(),false);
+ assert.equal(await bar.isVisible(),false);
+ assert.match(await page.locator('#match-list').textContent(),/Proposals are waiting/i);
+ assert.equal(await page.locator('#match-reload').isVisible(),true);
+ assert.equal(await page.evaluate(()=>requests.some(r=>r.path.includes('refresh=true')||r.options?.method==='POST')),false);
+ const waiting=await page.evaluate(()=>review([candidate('server-was-waiting')],1,'waiting-cards'));
+ await respond('review',waiting);
+ await page.waitForFunction(()=>!!document.querySelector('#match-list [data-key="server-was-waiting"]'));
+ assert.equal(await final.isVisible(),false);
  await page.evaluate(()=>stopTimers());
  // Explicit ownership of finally from a superseded interactive load.
  await page.evaluate(()=>{reset([],1);window.oldLoad=fixture.loadMatchReview(false,true)});await take('review');await page.evaluate(()=>{window.oldLoadRequest=requests.splice(requests.findIndex(r=>r.path.includes('/dispatcharr/review')),1)[0];fixture.invalidateDispatchReview();dispatchBusy=false;matchReview=review();setImpact({state:'running',rows:[]});window.newToken=fixture.beginReviewProgress('results')});await page.evaluate(()=>oldLoadRequest.resolve(review([],0,'complete')));await page.evaluate(()=>oldLoad);await checkBar('Loading review results…');assert.equal(await page.evaluate(()=>fixture.ownsReviewProgress(newToken)),true);
