@@ -122,8 +122,9 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 		namePhase := s.runCanonicalQueuePhase(ctx, revision)
 		if !namePhase.allowsSupplemental() {
 			s.settleCanonicalQueuePhase(revision, namePhase)
+			continue
 		}
-		for attempt := 0; namePhase.allowsSupplemental() && attempt < 2; attempt++ {
+		for attempt := 0; attempt < 2; attempt++ {
 			// Primary refresh owns its own flag. Background preparation never
 			// reserves refreshMu, so a slow draft cannot reject a user Refresh.
 

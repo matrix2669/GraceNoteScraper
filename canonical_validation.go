@@ -176,12 +176,13 @@ func (outcome canonicalPhaseOutcome) allowsSupplemental() bool {
 // keep the published coordinator's canonical pass and its two queue checks.
 func (s *dispatcharrServer) runCanonicalQueuePhase(ctx context.Context, revision uint64) canonicalPhaseOutcome {
 	scheduler, coordinated := any(s).(interface {
-		canonicalQueueLease(context.Context, uint64) (context.Context, func() bool, func(context.Context, reviewAdmission, string, string, func()) bool, func() bool)
+		canonicalQueueLease(context.Context, uint64) (context.Context, func() bool, func(context.Context, reviewAdmission, string, string, func()) bool, func(bool) bool)
 	})
 	if coordinated {
 		parent, current, publish, handoff := scheduler.canonicalQueueLease(ctx, revision)
 		outcome := s.validateCanonicalNamesWithLease(parent, current, publish)
-		if outcome.allowsSupplemental() && !handoff() {
+		continued := handoff(outcome.allowsSupplemental())
+		if outcome.allowsSupplemental() && !continued {
 			return canonicalPhaseSuperseded
 		}
 		return outcome
