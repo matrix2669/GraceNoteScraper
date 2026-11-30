@@ -20,6 +20,7 @@ const (
 	DefaultIPTVOrgURL = "https://iptv-org.github.io/api/channels.json"
 	catalogBaseURL    = "https://raw.githubusercontent.com/matrix2669/Dispatcharr-Lineuparr-Plugin/main/Lineuparr/"
 	maxSourceBytes    = 32 << 20
+	sourceCacheMaxAge = 24 * time.Hour
 )
 
 type ServiceOptions struct {
@@ -224,15 +225,9 @@ func (s *Service) fetchSource(ctx context.Context, rawURL string) ([]byte, strin
 		return nil, "error", "Source URL must use HTTP or HTTPS", errors.New("invalid source URL")
 	}
 	cachePath := filepath.Join(s.options.CacheDir, shortHash(rawURL)+".json")
-	cached, cacheErr := os.ReadFile(cachePath)
-	if cacheErr == nil && !json.Valid(cached) {
-		cacheErr = errors.New("cached source is not valid JSON")
-		cached = nil
-	}
-	if cacheErr == nil {
-		if info, err := os.Stat(cachePath); err == nil && time.Since(info.ModTime()) < 24*time.Hour {
-			return cached, "cached", "Using a source copy cached within the last 24 hours", nil
-		}
+	cached, modified, cacheErr := readSourceCache(cachePath)
+	if cacheErr == nil && time.Since(modified) < sourceCacheMaxAge {
+		return cached, "cached", "Using a source copy cached within the last 24 hours", nil
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -271,6 +266,31 @@ func (s *Service) fetchSource(ctx context.Context, rawURL string) ([]byte, strin
 		err = errors.New("source fetch failed")
 	}
 	return nil, "error", "The source could not be loaded", err
+}
+
+// readSourceCache uses a single opened file for bytes and freshness; a
+// concurrently replaced path cannot attach a new timestamp to old bytes.
+func readSourceCache(path string) ([]byte, time.Time, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxSourceBytes {
+		return nil, time.Time{}, errors.New("invalid cached source file")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxSourceBytes+1))
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if len(data) > maxSourceBytes || !json.Valid(data) {
+		return nil, time.Time{}, errors.New("invalid cached source JSON")
+	}
+	return data, info.ModTime(), nil
 }
 
 func publicSourceURL(rawURL string) string {

@@ -13,6 +13,14 @@ import (
 // input are never replaced. Current eligible service families outrank historical
 // aliases, even when an old alias is longer or has more provider provenance.
 func reviewDisplayName(c builder.DraftChannel) string {
+	name, _ := resolveReviewDisplayName(c)
+	return name
+}
+
+// resolveReviewDisplayName reports whether the editor label has descriptive
+// evidence. Bare affiliate and generated fallbacks remain useful in the editor,
+// but must not replace the legacy guide label.
+func resolveReviewDisplayName(c builder.DraftChannel) (string, bool) {
 	normalize := func(value string) string {
 		return strings.Map(func(r rune) rune {
 			if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
@@ -39,7 +47,7 @@ func reviewDisplayName(c builder.DraftChannel) string {
 	// labels only, never aliases or downstream identity proof.
 	for _, e := range c.SupplementalEvidence {
 		if e.RootStationID == c.StationID && valid(e.Value) {
-			return strings.TrimSpace(e.Value)
+			return strings.TrimSpace(e.Value), true
 		}
 	}
 	family := ""
@@ -64,10 +72,10 @@ func reviewDisplayName(c builder.DraftChannel) string {
 		}
 	}
 	if family != "" && valid(family) {
-		return family
+		return family, true
 	}
 	if valid(c.Name) && !strings.HasPrefix(strings.ToLower(c.NameSource), "dispatcharr") {
-		return strings.TrimSpace(c.Name)
+		return strings.TrimSpace(c.Name), c.NameMethod != "safe affiliate name" && c.NameMethod != "generated fallback"
 	}
 	best, score := "", 0
 	for _, a := range c.AliasEvidence {
@@ -99,12 +107,12 @@ func reviewDisplayName(c builder.DraftChannel) string {
 		}
 	}
 	if best != "" {
-		return best
+		return best, true
 	}
 	if valid(c.Affiliate) {
-		return strings.TrimSpace(c.Affiliate)
+		return strings.TrimSpace(c.Affiliate), false
 	}
-	return c.Name
+	return c.Name, false
 }
 
 // reviewIdentity is shared by both backend origins, alternatives and history.

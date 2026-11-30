@@ -802,11 +802,15 @@ func applyAliasSuppressions(channel *DraftChannel, suppressed []string) {
 	channel.SuppressedAliasEvidence = removed
 }
 
+// NormalizeStationPlacement supplies the editor's station, number and callsign
+// comparison values without changing their underlying provider identifiers.
+func NormalizeStationPlacement(stationID, number, callSign string) (string, string, string) {
+	return strings.TrimSpace(stationID), strings.TrimSpace(number), cleanText(callSign)
+}
+
 func normalizeInput(input InputChannel) InputChannel {
-	input.StationID = strings.TrimSpace(input.StationID)
+	input.StationID, input.Number, input.CallSign = NormalizeStationPlacement(input.StationID, input.Number, input.CallSign)
 	input.PlacementID = strings.TrimSpace(input.PlacementID)
-	input.Number = strings.TrimSpace(input.Number)
-	input.CallSign = cleanText(input.CallSign)
 	input.Affiliate = cleanText(input.Affiliate)
 	if input.Key == "" {
 		input.Key = input.PlacementID

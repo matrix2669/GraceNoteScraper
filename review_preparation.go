@@ -8,7 +8,6 @@ import (
 	"github.com/daniel-widrick/GraceNoteScraper/guide"
 	builder "github.com/daniel-widrick/GraceNoteScraper/lineuparr"
 	"github.com/daniel-widrick/GraceNoteScraper/lineupindex"
-	"github.com/daniel-widrick/GraceNoteScraper/providersource"
 	"net/http"
 	"time"
 )
@@ -73,9 +72,7 @@ func (s *lineuparrServer) preparedInputs(w http.ResponseWriter) (appconfig.Confi
 	if !ok {
 		return config, nil, nil, false
 	}
-	sources := builder.ApplyProviderGuideAliasesForLineup(config.Gracenote.ProviderName, config.Gracenote.Location, config.Gracenote.PostalCode, inputs)
-	sources = append(sources, s.builder.ApplyEmbeddedCatalogs(inputs)...)
-	sources = append(sources, s.applyMarketAliases(config.Gracenote.Country, config.Gracenote.PostalCode, providersource.OfficialSourceID(config.Gracenote.ProviderName), inputs, lineupindex.EvidenceContext{Country: config.Gracenote.Country, PostalCode: config.Gracenote.PostalCode, LineupID: config.Gracenote.LineupID, Device: config.Gracenote.Device, Headend: config.Gracenote.HeadendID, Language: config.Gracenote.Language, Fingerprint: config.Fingerprint()})...)
+	sources := s.attachEditorNameEvidence(config, inputs)
 	if key != s.reviewInputsRevision() {
 		http.Error(w, "Review evidence changed; reload the draft", 409)
 		return config, nil, nil, false

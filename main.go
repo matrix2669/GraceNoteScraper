@@ -381,8 +381,12 @@ func runScrape(pref web.Preferences, tmdbClient *tmdb.Client, baseURL string, ch
 	return tvGuide, nil
 }
 
-func persistGuideFiles(tvGuide *guide.TVGuide, sourceFingerprint string) error {
-	if err := writeGuideFile(tvGuide); err != nil {
+func persistGuideFiles(tvGuide *guide.TVGuide, sourceFingerprint string, xmltvView ...*guide.TVGuide) error {
+	rendered := tvGuide
+	if len(xmltvView) > 0 && xmltvView[0] != nil {
+		rendered = xmltvView[0]
+	}
+	if err := writeGuideFile(rendered); err != nil {
 		return err
 	}
 	if err := saveGuideCache(tvGuide, sourceFingerprint); err != nil {
@@ -579,11 +583,15 @@ func planGuideStartup(cache guideCacheLoadResult, xmltvErr error) guideStartupPl
 	return plan
 }
 
-func restoreMissingGuideFile(cache guideCacheLoadResult, xmltvErr error) (error, bool) {
+func restoreMissingGuideFile(cache guideCacheLoadResult, xmltvErr error, project ...func(*guide.TVGuide) *guide.TVGuide) (error, bool) {
 	if cache.Status != guideCacheReady || !errors.Is(xmltvErr, os.ErrNotExist) {
 		return xmltvErr, false
 	}
-	if err := writeGuideFile(cache.Guide); err != nil {
+	rendered := cache.Guide
+	if len(project) > 0 && project[0] != nil {
+		rendered = project[0](rendered)
+	}
+	if err := writeGuideFile(rendered); err != nil {
 		return fmt.Errorf("rebuild XMLTV from guide cache: %w", err), false
 	}
 	return nil, true
@@ -700,7 +708,7 @@ func copyGuideFile(source, destination string) error {
 
 // startScraper runs the active lineup on a 24-hour timer and accepts immediate
 // requests after setup changes.
-func startScraper(ctx context.Context, state *GuideState, store *appconfig.Store, tmdbClient *tmdb.Client, baseURL string, initialDelay time.Duration, trigger <-chan struct{}, jellyfinURL, jellyfinAPIKey string, filterEnabled bool, status *scrapeStatus) {
+func startScraper(ctx context.Context, state *GuideState, store *appconfig.Store, tmdbClient *tmdb.Client, baseURL string, initialDelay time.Duration, trigger <-chan struct{}, jellyfinURL, jellyfinAPIKey string, filterEnabled bool, status *scrapeStatus, names *lineuparrServer) {
 	if initialDelay <= 0 {
 		initialDelay = 24 * time.Hour
 	}
@@ -749,7 +757,8 @@ func startScraper(ctx context.Context, state *GuideState, store *appconfig.Store
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if err := persistGuideFiles(g, fingerprint); err != nil {
+				rendered := names.xmltvStationNames(ctx, g, config)
+				if err := persistGuideFiles(g, fingerprint, rendered); err != nil {
 					return err
 				}
 				state.UpdateForSource(g, fingerprint)
@@ -1362,6 +1371,44 @@ func main() {
 	}
 	defer tmdbClient.Close()
 
+	state := &GuideState{}
+	lineupProviders := web.NewProviderClient()
+	var marketService *lineupindex.Service
+	marketIndexPath := util.GetEnv("MARKET_INDEX_PATH", "market_index.json")
+	spectrumCatalogPath := util.GetEnv("SPECTRUM_CATALOG_PATH", filepath.Join(filepath.Dir(marketIndexPath), "spectrum_catalog_cache.json"))
+	service, serviceErr := lineupindex.NewService(lineupindex.ServiceConfig{
+		Path:        marketIndexPath,
+		SnapshotDir: util.GetEnv("LINEUP_SNAPSHOT_DIR", ""),
+		ProviderAccess: func(provider web.Provider, postal string) string {
+			if lineupindex.ExcludedEnrichmentProvider(provider.Name) {
+				return "excluded"
+			}
+			source, ok := lineuparrbuilder.ProviderGuideSourceForLineup(provider.Name, provider.Location, postal)
+			if !ok {
+				return "unsupported"
+			}
+			if source.LocationMode == "address" {
+				return "address-required"
+			}
+			return "public"
+		},
+		Providers: lineupProviders,
+		Grids:     lineupindex.WebGridFetcher{},
+		Evidence: providersource.NewService(providersource.Options{
+			UseEmbeddedCatalogs:  referenceCatalogsEnabled,
+			SpectrumCatalogPath:  spectrumCatalogPath,
+			SpectrumRefreshToken: util.GetEnv("SPECTRUM_CATALOG_REFRESH_TOKEN", ""),
+		}),
+		CurrentStations: func() map[string][]string { return currentStationNames(state.Get()) },
+		ProviderDelay:   500 * time.Millisecond,
+		GridDelay:       5 * time.Second,
+	})
+	if serviceErr != nil {
+		log.Printf("Local lineup index is unavailable: %v", serviceErr)
+	} else {
+		marketService = service
+		log.Printf("Local lineup index ready")
+	}
 	// --guide-only: always scrape, write output, exit
 	if *guideOnly {
 		config, configured, _ := configStore.Get()
@@ -1369,7 +1416,14 @@ func main() {
 			applog.Fatalf("no provider is configured. Run server mode and open /setup, or provide complete GN_* environment settings.")
 		}
 		log.Println("Starting scrape (guide-only mode)...")
-		if _, err := runScrape(config.Preferences(), tmdbClient, baseURL, channelFilter, config.Fingerprint(), nil, nil); err != nil {
+		names := &lineuparrServer{builder: lineuparrBuilder, marketIndex: marketService}
+		persist := func(g *guide.TVGuide) (bool, error) {
+			return configStore.WhileCurrent(config.Fingerprint(), func() error {
+				rendered := names.xmltvStationNames(context.Background(), g, config)
+				return persistGuideFiles(g, config.Fingerprint(), rendered)
+			})
+		}
+		if _, err := runScrape(config.Preferences(), tmdbClient, baseURL, channelFilter, config.Fingerprint(), nil, persist); err != nil {
 			applog.Fatalf("scrape failed: %v", err)
 		}
 		log.Println("--guide-only: done")
@@ -1386,7 +1440,10 @@ func main() {
 		_, xmltvErr := os.Stat("xmlguide.xmltv")
 		cache := loadGuideCache(config.Fingerprint())
 		var rebuilt bool
-		xmltvErr, rebuilt = restoreMissingGuideFile(cache, xmltvErr)
+		names := &lineuparrServer{builder: lineuparrBuilder, marketIndex: marketService}
+		xmltvErr, rebuilt = restoreMissingGuideFile(cache, xmltvErr, func(g *guide.TVGuide) *guide.TVGuide {
+			return names.xmltvStationNames(context.Background(), g, config)
+		})
 		if rebuilt {
 			log.Println("Rebuilt missing xmlguide.xmltv from the source-matching guide cache")
 		}
@@ -1416,7 +1473,6 @@ func main() {
 		nextScrapeIn = immediateGuideRefreshWait
 		log.Println("Cached guide is usable; resuming pending TMDB enrichment without downloading grids")
 	}
-	state := &GuideState{}
 	initialFingerprint := ""
 	if configured {
 		initialFingerprint = config.Fingerprint()
@@ -1436,7 +1492,7 @@ func main() {
 	scrapeTrigger := make(chan struct{}, 1)
 	setupHandlers := &setupServer{
 		store:          configStore,
-		providers:      web.NewProviderClient(),
+		providers:      lineupProviders,
 		channelCounter: webProviderChannelCounter{},
 		scrapeStatus:   guideStatus,
 		onProviderSaved: func(changed bool) {
@@ -1447,42 +1503,6 @@ func main() {
 			guideStatus.queue("Guide build queued")
 			queueScrape(scrapeTrigger)
 		},
-	}
-	var marketService *lineupindex.Service
-	marketIndexPath := util.GetEnv("MARKET_INDEX_PATH", "market_index.json")
-	spectrumCatalogPath := util.GetEnv("SPECTRUM_CATALOG_PATH", filepath.Join(filepath.Dir(marketIndexPath), "spectrum_catalog_cache.json"))
-	service, serviceErr := lineupindex.NewService(lineupindex.ServiceConfig{
-		Path:        marketIndexPath,
-		SnapshotDir: util.GetEnv("LINEUP_SNAPSHOT_DIR", ""),
-		ProviderAccess: func(provider web.Provider, postal string) string {
-			if lineupindex.ExcludedEnrichmentProvider(provider.Name) {
-				return "excluded"
-			}
-			source, ok := lineuparrbuilder.ProviderGuideSourceForLineup(provider.Name, provider.Location, postal)
-			if !ok {
-				return "unsupported"
-			}
-			if source.LocationMode == "address" {
-				return "address-required"
-			}
-			return "public"
-		},
-		Providers: setupHandlers.providers,
-		Grids:     lineupindex.WebGridFetcher{},
-		Evidence: providersource.NewService(providersource.Options{
-			UseEmbeddedCatalogs:  referenceCatalogsEnabled,
-			SpectrumCatalogPath:  spectrumCatalogPath,
-			SpectrumRefreshToken: util.GetEnv("SPECTRUM_CATALOG_REFRESH_TOKEN", ""),
-		}),
-		CurrentStations: func() map[string][]string { return currentStationNames(state.Get()) },
-		ProviderDelay:   500 * time.Millisecond,
-		GridDelay:       5 * time.Second,
-	})
-	if serviceErr != nil {
-		log.Printf("Local lineup index is unavailable: %v", serviceErr)
-	} else {
-		marketService = service
-		log.Printf("Local lineup index ready")
 	}
 	nominatimURL := strings.TrimSpace(util.GetEnv("NOMINATIM_URL", geocode.DefaultNominatimURL))
 	var addressSearcher providerAddressSearcher
@@ -1534,7 +1554,7 @@ func main() {
 	} else {
 		log.Printf("Next scrape in %s", nextScrapeIn.Round(time.Minute))
 	}
-	go startScraper(ctx, state, configStore, tmdbClient, baseURL, nextScrapeIn, scrapeTrigger, jellyfinURL, jellyfinAPIKey, channelFilterEnabled, guideStatus)
+	go startScraper(ctx, state, configStore, tmdbClient, baseURL, nextScrapeIn, scrapeTrigger, jellyfinURL, jellyfinAPIKey, channelFilterEnabled, guideStatus, lineuparrHandlers)
 
 	// HTTP server
 	mux := http.NewServeMux()
