@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/daniel-widrick/GraceNoteScraper/appconfig"
 	"github.com/daniel-widrick/GraceNoteScraper/dispatcharr"
 	builder "github.com/daniel-widrick/GraceNoteScraper/lineuparr"
 )
@@ -71,7 +72,12 @@ func TestRemoveMissingWarningKeepsPresentGroupSiblings(t *testing.T) {
 				}
 				before = s.lineup.builder.ReviewStateToken()
 			}
+			projection := s.lineup.automaticProjection
+			s.lineup.automaticProjection = func(*builder.Draft, appconfig.Config) {
+				t.Error("Remove must not project automatic matching to verify an exact missing choice")
+			}
 			w := supplementalRequest(t, s, http.MethodDelete, "/decision", map[string]any{"missing": items[0]})
+			s.lineup.automaticProjection = projection
 			if returned {
 				if w.Code != 409 || s.lineup.builder.ReviewStateToken() != before {
 					t.Fatal(w.Code, w.Body.String())

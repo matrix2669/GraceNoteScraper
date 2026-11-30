@@ -58,6 +58,10 @@ if(!process.env.REVIEW_HANDLER_URL){
     await page.evaluate(()=>{
      const real=window.fetch;window.holdRecoveryDraft=true;window.recoveryDraftHeld=false;
      window.fetch=async(path,options)=>{
+      if(String(path).includes('/dispatcharr/decision?operation=') && (window.busyRecoveryReads || 0)<2){
+       window.busyRecoveryReads=(window.busyRecoveryReads||0)+1;
+       return new Response('A save or stream refresh is still running; check saved state again',{status:409});
+      }
       const response=await real(path,options);
       if(holdRecoveryDraft&&String(path).includes('/lineuparr/draft')){
        holdRecoveryDraft=false;window.recoveryDraftHeld=true;
@@ -70,6 +74,8 @@ if(!process.env.REVIEW_HANDLER_URL){
     await page.locator('#match-save-recovery button').click();
     await page.waitForFunction(()=>recoveryDraftHeld&&matchActionState(originalKey).state==='saved'&&!dispatchBusy);
     assert.equal(await page.evaluate(()=>pendingDecisions.size),0,'receipt settlement did not drain original logical job');
+    assert.equal(await page.evaluate(()=>busyRecoveryReads),2,'manual recovery must retry both exact busy receipt replies');
+    assert.equal(await page.evaluate(()=>receipt.posts),0,'recovery must not resend the lost write');
     await page.evaluate(()=>releaseRecoveryDraft());
     await page.waitForFunction(()=>!recoverMatchActions.pending&&matchActionState(originalKey).state==='saved'&&!dispatchBusy);
     await page.evaluate(()=>loadMatchReview(false,true));
