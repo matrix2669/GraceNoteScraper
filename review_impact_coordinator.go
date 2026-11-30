@@ -30,6 +30,7 @@ type impactRequest uint8
 const (
 	backgroundImpact impactRequest = iota
 	decisionImpact
+	refreshImpact
 	explicitImpact
 )
 
@@ -45,6 +46,7 @@ func (s *dispatcharrServer) deferImpactAfterUndo() {
 	defer s.impactMu.Unlock()
 	s.impactDirty++
 	s.cache.impactDecisionRevision = 0
+	s.cache.impactPromotableRevision = 0
 	s.cache.impactRecoveryGate = nil
 	if s.cache.impactPhaseCancel != nil {
 		s.cache.impactPhaseCancel()
@@ -56,6 +58,10 @@ func (s *dispatcharrServer) deferImpactAfterUndo() {
 }
 
 func (s *dispatcharrServer) requestImpact(request impactRequest) {
+	fixture := s.cache.impactRequestKeyFixture
+	if fixture != nil {
+		fixture(request, "")
+	}
 	// Read owner tokens before the scheduler mutex, preserving save lock order.
 	inputs := s.lineup.reviewInputsRevision()
 	state := s.lineup.builder.ReviewStateToken()
@@ -65,6 +71,9 @@ func (s *dispatcharrServer) requestImpact(request impactRequest) {
 	snapshot := snapshotIdentity(s.snapshot)
 	s.reviewMu.RUnlock()
 	key := supplementalHash([]any{configurationToken(inputs.config), fmt.Sprintf("%p", inputs.guide), inputs.policy, inputs.index, inputs.tmdb, inputs.choices, state, s.lineup.builder.ExportNameToken(), inventory, snapshot, conn.Fingerprint()})
+	if fixture != nil {
+		fixture(request, key)
+	}
 	s.impactMu.Lock()
 	defer s.impactMu.Unlock()
 	if s.impactSignal == nil || s.impactContext.Err() != nil {
@@ -73,7 +82,16 @@ func (s *dispatcharrServer) requestImpact(request impactRequest) {
 	if s.impactLifecycle == "check-needed" && request == backgroundImpact {
 		return
 	}
-	if request != explicitImpact && s.impactLifecycle != "check-needed" && s.impactRequestedKey == key {
+	if (request == backgroundImpact || request == decisionImpact) && s.impactLifecycle != "check-needed" && s.impactRequestedKey == key {
+		if request == decisionImpact && s.cache.impactPromotableRevision == s.impactDirty {
+			// Upgrade the current evaluation in place. It may already be
+			// running or waiting on a stale result with the same inputs.
+			s.cache.impactPromotableRevision = 0
+			s.cache.impactDecisionRevision = s.impactDirty
+			if s.impactStatusLocked() == "stale" {
+				s.wakeImpactLocked()
+			}
+		}
 		return
 	}
 	if s.cache.impactPhaseCancel != nil {
@@ -81,8 +99,13 @@ func (s *dispatcharrServer) requestImpact(request impactRequest) {
 	}
 	s.cache.impactRecoveryGate = nil
 	s.cache.impactDecisionRevision = 0
-	if request == decisionImpact {
-		s.cache.impactDecisionRevision = s.impactDirty + 1
+	s.cache.impactPromotableRevision = 0
+	nextRevision := s.impactDirty + 1
+	switch request {
+	case decisionImpact:
+		s.cache.impactDecisionRevision = nextRevision
+	case backgroundImpact, refreshImpact:
+		s.cache.impactPromotableRevision = nextRevision
 	}
 	s.impactRequestedKey = key
 	s.impactDirty++
@@ -90,6 +113,10 @@ func (s *dispatcharrServer) requestImpact(request impactRequest) {
 	if s.impact != nil && s.impact.response.State == "running" {
 		s.impact.cancel()
 	}
+	s.wakeImpactLocked()
+}
+
+func (s *dispatcharrServer) wakeImpactLocked() {
 	select {
 	case s.impactSignal <- struct{}{}:
 	default:
@@ -122,19 +149,26 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 	defer close(stopped)
 	var revision uint64
 	var baseline impactRetryInput
-	var retryPending bool
+	var retryPending, reportDecision bool
 	var phase string
 	for {
 		var replay *reviewQueueGeneration
 		if retryPending {
-			replay = s.retryWorkflowOnlyImpact(ctx, revision, baseline)
+			fromDecision, retain := s.finishImpactAdmission(revision)
+			if fromDecision && baseline.withoutWorkflow != "" {
+				replay = s.retryWorkflowOnlyImpact(ctx, revision, baseline)
+				reportDecision = true
+			}
+			if !retain {
+				baseline = impactRetryInput{}
+			}
 			retryPending = false
 		}
 		if replay == nil {
-			if baseline.withoutWorkflow != "" {
+			if reportDecision {
 				s.logIncompleteDecisionCheck(ctx, revision, phase)
+				reportDecision = false
 			}
-			baseline = impactRetryInput{}
 			select {
 			case <-ctx.Done():
 				return
@@ -166,16 +200,24 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 			s.impactMu.Lock()
 			// A buffered wake can describe the revision already sampled after
 			// the quiet period. Only a newly queued revision gets an attempt.
-			if s.impactDirty == revision || s.impactLifecycle != "queued" {
+			if s.impactDirty == revision {
+				// Only a newly granted decision can use a retained baseline.
+				// An ordinary duplicate never gets another initial attempt.
+				retryPending = baseline.withoutWorkflow != "" && s.cache.impactDecisionRevision == revision
 				s.impactMu.Unlock()
 				continue
 			}
+			if s.impactLifecycle != "queued" {
+				s.impactMu.Unlock()
+				baseline = impactRetryInput{}
+				continue
+			}
 			revision = s.impactDirty
-			fromDecision := s.cache.impactDecisionRevision == revision
+			retryPending = s.canCaptureImpactRetryLocked(revision)
 			s.impactMu.Unlock()
-			if fromDecision && s.canCheckQueue(ctx, revision) {
+			baseline = impactRetryInput{}
+			if retryPending && s.canCheckQueue(ctx, revision) {
 				baseline = s.captureImpactRetryInput()
-				retryPending = true
 			}
 		}
 		phase = "queue"
@@ -259,6 +301,30 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 		}
 		s.finishImpactPhase(phaseContext)
 	}
+}
+
+func (s *dispatcharrServer) canCaptureImpactRetryLocked(revision uint64) bool {
+	return s.cache.impactDecisionRevision == revision || s.cache.impactPromotableRevision == revision
+}
+
+// A stale generic attempt may still receive the acknowledgement for the same
+// inputs. Retain its baseline until that grant or a newer revision arrives.
+func (s *dispatcharrServer) finishImpactAdmission(revision uint64) (decision, retain bool) {
+	s.impactMu.Lock()
+	defer s.impactMu.Unlock()
+	if s.impactDirty != revision {
+		return false, false
+	}
+	if s.cache.impactDecisionRevision == revision {
+		return true, false
+	}
+	if s.cache.impactPromotableRevision == revision {
+		if s.impactStatusLocked() == "stale" {
+			return false, true
+		}
+		s.cache.impactPromotableRevision = 0
+	}
+	return false, false
 }
 
 type impactRetryInput struct {
@@ -472,6 +538,6 @@ func (s *dispatcharrServer) endImpactRefresh() {
 	resume := s.impactRefreshes == 0
 	s.impactMu.Unlock()
 	if resume {
-		s.recoverImpact()
+		s.requestImpact(refreshImpact)
 	}
 }
