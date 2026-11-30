@@ -7,7 +7,7 @@ import (
 )
 
 // Keep the queue/scheduler extension in its owning file, independent of peer
-// snapshot fields on dispatcharrServer.
+// server fields on peer owners. It is embedded in the stream cache.
 type reviewQueueState struct {
 	queueMu             sync.Mutex
 	queueEvidence       *reviewQueueEvidence
@@ -44,10 +44,10 @@ func (s *dispatcharrServer) rememberQueueEvidence(generation reviewQueueGenerati
 	if response.ReviewStatus != "current" || !response.Supplemental.Complete || !s.lineup.reusableEvidence() {
 		return
 	}
-	s.queueMu.Lock()
-	defer s.queueMu.Unlock()
+	s.cache.queueMu.Lock()
+	defer s.cache.queueMu.Unlock()
 	if generation == s.queueGeneration() {
-		s.queueEvidence = &reviewQueueEvidence{generation, queueEvidenceResponse(response)}
+		s.cache.queueEvidence = &reviewQueueEvidence{generation, queueEvidenceResponse(response)}
 	}
 }
 
@@ -79,7 +79,7 @@ type impactQueueGateKey struct{}
 
 func (s *dispatcharrServer) withImpactGate(ctx context.Context, revision uint64) context.Context {
 	s.impactMu.Lock()
-	gate := s.impactGate
+	gate := s.cache.impactGate
 	s.impactMu.Unlock()
 	if gate == nil || gate.revision != revision {
 		return ctx

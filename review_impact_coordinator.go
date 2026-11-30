@@ -33,8 +33,8 @@ func (s *dispatcharrServer) deferImpactAfterUndo() {
 	s.impactMu.Lock()
 	defer s.impactMu.Unlock()
 	s.impactDirty++
-	if s.impactPhaseCancel != nil {
-		s.impactPhaseCancel()
+	if s.cache.impactPhaseCancel != nil {
+		s.cache.impactPhaseCancel()
 	}
 	s.impactLifecycle = "check-needed"
 	if s.impact != nil && s.impact.response.State == "running" && s.impact.cancel != nil {
@@ -63,8 +63,8 @@ func (s *dispatcharrServer) requestImpact(recovery, resumeAfterUndo bool) {
 	if !recovery && s.impactLifecycle != "check-needed" && s.impactRequestedKey == key {
 		return
 	}
-	if s.impactPhaseCancel != nil {
-		s.impactPhaseCancel()
+	if s.cache.impactPhaseCancel != nil {
+		s.cache.impactPhaseCancel()
 	}
 	s.impactRequestedKey = key
 	s.impactDirty++
@@ -141,7 +141,7 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 		}
 		revision := s.impactDirty
 		phaseContext, phaseCancel := context.WithCancel(ctx)
-		s.impactPhaseCancel = phaseCancel
+		s.cache.impactPhaseCancel = phaseCancel
 		s.impactLifecycle = "preparing"
 		s.impactMu.Unlock()
 		for attempt := 0; attempt < 2; attempt++ {
@@ -218,20 +218,20 @@ func (s *dispatcharrServer) finalCheckQueueClear(ctx context.Context, revision u
 	if blocked {
 		return false
 	}
-	s.queueMu.Lock()
-	defer s.queueMu.Unlock()
+	s.cache.queueMu.Lock()
+	defer s.cache.queueMu.Unlock()
 	generation := s.queueGeneration()
 	w := httptest.NewRecorder()
 	var response dispatcharrReviewResponse
 	ok := false
-	if evidence := s.queueEvidence; evidence != nil && evidence.generation == generation {
+	if evidence := s.cache.queueEvidence; evidence != nil && evidence.generation == generation {
 		response, ok = evidence.response, true
 	} else {
 		r := httptest.NewRequest(http.MethodGet, "/review?limit=1", nil).WithContext(ctx)
 		build, built := s.buildReviewMode(w, r, false, true)
 		response, ok = build.response, built
 		if ok && generation == s.queueGeneration() {
-			s.queueEvidence = &reviewQueueEvidence{generation, queueEvidenceResponse(response)}
+			s.cache.queueEvidence = &reviewQueueEvidence{generation, queueEvidenceResponse(response)}
 		}
 	}
 	if generation != s.queueGeneration() {
@@ -250,7 +250,7 @@ func (s *dispatcharrServer) finalCheckQueueClear(ctx context.Context, revision u
 	case response.CandidateCount != 0:
 		s.impactLifecycle = "waiting-cards"
 	default:
-		s.impactGate = &impactQueueGate{revision: revision, generation: generation}
+		s.cache.impactGate = &impactQueueGate{revision: revision, generation: generation}
 		s.impactLifecycle = "preparing"
 		return true
 	}

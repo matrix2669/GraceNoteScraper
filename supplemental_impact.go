@@ -296,8 +296,8 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	// publication. A save in the gate-to-worker gap cannot lend its new inputs
 	// the prior generation's empty proof.
 	initialResponse := job.response
-	if s.beforeImpactInstall != nil {
-		s.beforeImpactInstall()
+	if s.cache.beforeImpactInstall != nil {
+		s.cache.beforeImpactInstall()
 	}
 	installed := s.saveWhileCurrent(conn, config, func() error {
 		return s.commitAdmittedDecision(reviewAdmission{inputs: inputs}, func() error {

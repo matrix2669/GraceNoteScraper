@@ -66,8 +66,6 @@ type dispatcharrServer struct {
 	progress                dispatcharrMatchProgress
 	snapshot                dispatcharrMatchSnapshot
 	matcher                 func(context.Context, string, string, []dispatcharr.MatchChannel, []dispatcharr.Stream, map[string]dispatcharr.Decision) (dispatcharr.CandidateSet, string, error)
-
-	reviewQueueState
 }
 
 type dispatcharrMatchProgress struct {
@@ -127,6 +125,8 @@ type dispatcharrStreamCache struct {
 	fetchedAt   time.Time
 	streams     []dispatcharr.Stream
 	digest      string
+
+	reviewQueueState
 }
 
 type dispatcharrConfigResponse struct {
@@ -722,8 +722,8 @@ func (s *dispatcharrServer) buildReviewMode(w http.ResponseWriter, r *http.Reque
 		c.ChannelDisplayName = reviewDisplayName(channel)
 		c.ChannelCallSign = channel.CallSign
 	}
-	if s.queueProjection != nil {
-		s.queueProjection()
+	if s.cache.queueProjection != nil {
+		s.cache.queueProjection()
 	}
 	allGroups := dispatcharr.GroupCandidates(matches.All)
 	groups := attachDispatcharrAlternatives(allGroups, allGroups)

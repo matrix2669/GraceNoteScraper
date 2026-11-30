@@ -13,7 +13,7 @@ import (
 func TestQueueEvidenceFullUnionAndDeferredCheapGuards(t *testing.T) {
 	s, _ := supplementalServerFixture(t)
 	var projected atomic.Int32
-	s.queueProjection = func() { projected.Add(1) }
+	s.cache.queueProjection = func() { projected.Add(1) }
 	// Reading one card still computes and proves the full union.
 	w := httptest.NewRecorder()
 	s.handleReview(w, httptest.NewRequest("GET", "/review?limit=1", nil))
@@ -26,9 +26,9 @@ func TestQueueEvidenceFullUnionAndDeferredCheapGuards(t *testing.T) {
 	if projected.Load() != 1 {
 		t.Fatal("same-generation full union was rebuilt")
 	}
-	s.queueMu.Lock()
-	s.queueEvidence = nil
-	s.queueMu.Unlock()
+	s.cache.queueMu.Lock()
+	s.cache.queueEvidence = nil
+	s.cache.queueMu.Unlock()
 	s.deferImpactAfterUndo()
 	if s.finalCheckQueueClear(context.Background(), 1) || projected.Load() != 1 {
 		t.Fatal("Undo projected the queue")
@@ -41,7 +41,7 @@ func TestQueueEvidenceFullUnionAndDeferredCheapGuards(t *testing.T) {
 func TestQueueEvidenceFallbackCoalescesAndNeverCrossesSave(t *testing.T) {
 	s, view := supplementalServerFixture(t)
 	var projected atomic.Int32
-	s.queueProjection = func() { projected.Add(1) }
+	s.cache.queueProjection = func() { projected.Add(1) }
 	for i := 0; i < 2; i++ {
 		if s.finalCheckQueueClear(context.Background(), 0) {
 			t.Fatal("cards remain")
@@ -165,7 +165,7 @@ func TestSupplementalGateAtomicInstallationRejectsSupersedingMutation(t *testing
 				started.Add(1)
 				return dispatcharr.ImpactResult{}, nil
 			}
-			s.beforeImpactInstall = func() {
+			s.cache.beforeImpactInstall = func() {
 				switch mutation {
 				case "undo":
 					s.deferImpactAfterUndo()
@@ -208,7 +208,7 @@ func TestCachedBrowsingNeverFetchesInventoryOrScoresPrimary(t *testing.T) {
 		}
 	}
 	var union atomic.Int32
-	s.queueProjection = func() { union.Add(1) }
+	s.cache.queueProjection = func() { union.Add(1) }
 	for i := 0; i < 3; i++ {
 		s.handleSupplementalImpact(httptest.NewRecorder(), httptest.NewRequest("GET", "/impact", nil))
 	}
