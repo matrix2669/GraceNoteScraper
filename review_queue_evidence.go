@@ -3,18 +3,23 @@ package main
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"sync"
+
+	builder "github.com/daniel-widrick/GraceNoteScraper/lineuparr"
 )
 
 // Keep the queue/scheduler extension in its owning file, independent of peer
 // server fields on peer owners. It is embedded in the stream cache.
 type reviewQueueState struct {
-	queueMu             sync.Mutex
-	queueEvidence       *reviewQueueEvidence
-	queueProjection     func()             // actual full union projection instrumentation
-	beforeImpactInstall func()             // deterministic gate-to-install fixture seam
-	impactGate          *impactQueueGate   // guarded by impactMu
-	impactPhaseCancel   context.CancelFunc // guarded by impactMu
+	queueMu                sync.Mutex
+	queueEvidence          *reviewQueueEvidence
+	queueProjection        func()             // actual full union projection instrumentation
+	beforeImpactInstall    func()             // deterministic gate-to-install fixture seam
+	impactGate             *impactQueueGate   // guarded by impactMu
+	impactPhaseCancel      context.CancelFunc // guarded by impactMu
+	impactPhaseContext     context.Context    // guarded by impactMu
+	beforeCanonicalPublish func()             // deterministic publication fixture seam
 }
 
 // Evidence comes only from a successful full primary/supplemental union. The
@@ -22,10 +27,12 @@ type reviewQueueState struct {
 // Every save invalidates this identity; cross-save witness reuse is deliberately
 // excluded because aliases can affect other cards on the same channel.
 type reviewQueueGeneration struct {
-	inputs                      reviewInputsRevision
-	state, exportNames, derived string
-	reset                       uint64
-	impact                      *supplementalImpactJob
+	inputs                          reviewInputsRevision
+	state, exportNames              string
+	connection, snapshot, inventory string
+	canonical                       any // an immutable, comparable proof identity
+	reset                           uint64
+	impact                          *supplementalImpactJob
 }
 
 type reviewQueueEvidence struct {
@@ -34,13 +41,35 @@ type reviewQueueEvidence struct {
 }
 
 func (s *dispatcharrServer) queueGeneration() reviewQueueGeneration {
-	inputs, state, names, derived, reset := s.lineup.reviewInputsRevision(), s.lineup.builder.ReviewStateToken(), s.lineup.builder.ExportNameToken(), s.derivedRevision(), s.lineup.builder.ResetGeneration()
-	// A completed comparison can introduce extra/conflict cards without a
-	// durable mutation. Its immutable publication is part of the union input.
+	inputs := s.lineup.reviewInputsRevision()
+	state := s.lineup.builder.ReviewStateToken()
+	names := s.lineup.builder.ExportNameToken()
+	reset := s.lineup.builder.ResetGeneration()
+	conn, connected := s.config.Get()
+	generation := reviewQueueGeneration{inputs: inputs, state: state, exportNames: names, reset: reset}
+	if connected {
+		generation.connection = conn.Fingerprint()
+	}
+	s.reviewMu.RLock()
+	defer s.reviewMu.RUnlock()
+	s.cache.mu.Lock()
+	defer s.cache.mu.Unlock()
 	s.impactMu.Lock()
-	impact := s.queueImpactLocked()
-	s.impactMu.Unlock()
-	return reviewQueueGeneration{inputs, state, names, derived, reset, impact}
+	defer s.impactMu.Unlock()
+	generation.snapshot = snapshotIdentity(s.snapshot)
+	generation.inventory = s.cache.observationTokenLocked()
+	generation.canonical = s.currentCanonicalQueueProofLocked()
+	generation.impact = s.queueImpactLocked()
+	return generation
+}
+
+// The canonical owner exposes the immutable proof through this narrow seam.
+// A new proof may expose leads even when the scored snapshot is unchanged.
+func (s *dispatcharrServer) currentCanonicalQueueProofLocked() any {
+	if canonical, ok := any(s).(interface{ canonicalQueueProofLocked() any }); ok {
+		return canonical.canonicalQueueProofLocked()
+	}
+	return nil
 }
 
 // Caller holds impactMu. Completed job rows are immutable after publication.
@@ -112,5 +141,75 @@ func (s *dispatcharrServer) impactGateCurrent(ctx context.Context) bool {
 	}
 	s.impactMu.Lock()
 	defer s.impactMu.Unlock()
+	return s.impactGateScheduledLocked(gate) && ctx.Err() == nil
+}
+
+func (s *dispatcharrServer) impactGateScheduledLocked(gate impactQueueGate) bool {
 	return s.impactDirty == gate.revision && s.impactRefreshes == 0 && s.impactLifecycle != "check-needed"
+}
+
+// While holding the existing configuration, evidence, builder and review
+// locks, recheck every mutable part of the original queue generation. The
+// callback only installs prepared results while those locks remain held.
+func (s *dispatcharrServer) whileImpactGate(ctx context.Context, action func()) bool {
+	gate, ok := ctx.Value(impactQueueGateKey{}).(impactQueueGate)
+	if !ok || ctx.Err() != nil {
+		return false
+	}
+	generation := gate.generation
+	conn, connected := s.config.Get()
+	if !connected || conn.Fingerprint() != generation.connection {
+		return false
+	}
+	return s.saveWhileCurrent(conn, generation.inputs.config, func() error {
+		return s.commitAdmittedDecision(reviewAdmission{inputs: generation.inputs}, func() error {
+			return s.lineup.builder.WhileReviewValidation(generation.inputs.choices, generation.state, generation.exportNames, generation.reset, func() error {
+				s.reviewMu.Lock()
+				defer s.reviewMu.Unlock()
+				s.cache.mu.Lock()
+				defer s.cache.mu.Unlock()
+				s.impactMu.Lock()
+				defer s.impactMu.Unlock()
+				if ctx.Err() != nil || !s.impactGateScheduledLocked(gate) ||
+					generation.snapshot != snapshotIdentity(s.snapshot) ||
+					generation.inventory != s.cache.observationTokenLocked() ||
+					generation.canonical != s.currentCanonicalQueueProofLocked() ||
+					generation.impact != s.queueImpactLocked() {
+					return builder.ErrStaleReview
+				}
+				action()
+				return nil
+			})
+		})
+	}, httptest.NewRecorder())
+}
+
+// Called by the canonical owner at the original gate-to-worker handoff. The
+// phase context cancels canonical work immediately when Undo defers the check.
+func (s *dispatcharrServer) canonicalQueueLease(parent context.Context, revision uint64) (context.Context, func() bool, func(context.Context, reviewAdmission, string, string, func()) bool) {
+	s.impactMu.Lock()
+	phase := s.cache.impactPhaseContext
+	s.impactMu.Unlock()
+	if phase != nil {
+		parent = phase
+	}
+	ctx := s.withImpactGate(parent, revision)
+	return ctx, func() bool { return s.impactGateCurrent(ctx) }, func(runCtx context.Context, admission reviewAdmission, state, connection string, install func()) bool {
+		gate, ok := ctx.Value(impactQueueGateKey{}).(impactQueueGate)
+		if !ok || !gate.matchesWork(admission, state, connection) {
+			return false
+		}
+		if s.cache.beforeCanonicalPublish != nil {
+			s.cache.beforeCanonicalPublish()
+		}
+		return s.whileImpactGate(runCtx, install)
+	}
+}
+
+// A worker must prepare against the queue that admitted it as well as recheck
+// the current state at publication.
+func (gate impactQueueGate) matchesWork(admission reviewAdmission, state, connection string) bool {
+	g := gate.generation
+	return g.inputs == admission.inputs && g.state == state && g.connection == connection &&
+		g.snapshot == admission.snapshot && g.inventory == admission.inventory
 }

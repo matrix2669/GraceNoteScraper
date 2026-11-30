@@ -299,25 +299,34 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	if s.cache.beforeImpactInstall != nil {
 		s.cache.beforeImpactInstall()
 	}
-	installed := s.saveWhileCurrent(conn, config, func() error {
-		return s.commitAdmittedDecision(reviewAdmission{inputs: inputs}, func() error {
-			return s.lineup.builder.WhileReviewState(state, func() error {
-				return s.whileAdmissionSnapshot(reviewAdmission{snapshot: job.snapshot, inventory: job.inventory}, func() error {
-					s.impactMu.Lock()
-					defer s.impactMu.Unlock()
-					if automatic {
-						gate, ok := r.Context().Value(impactQueueGateKey{}).(impactQueueGate)
-						if !ok || gate.revision != s.impactDirty || gate.generation.impact != s.queueImpactLocked() || s.impactRefreshes > 0 || s.impactLifecycle == "check-needed" || r.Context().Err() != nil {
-							return builder.ErrStaleReview
-						}
-					}
-					job.cancel = cancel
-					s.impact = job
-					return nil
+	install := func() {
+		job.cancel = cancel
+		s.impact = job
+	}
+	var installed bool
+	if automatic {
+		gate, ok := ctx.Value(impactQueueGateKey{}).(impactQueueGate)
+		if ok && gate.matchesWork(reviewAdmission{inputs: job.inputs, snapshot: job.snapshot, inventory: job.inventory}, job.state, job.connection) &&
+			gate.generation.exportNames == job.exportNameToken && gate.generation.reset == job.reset {
+			installed = s.whileImpactGate(ctx, install)
+		}
+		if !installed {
+			http.Error(w, builder.ErrStaleReview.Error(), http.StatusConflict)
+		}
+	} else {
+		installed = s.saveWhileCurrent(conn, config, func() error {
+			return s.commitAdmittedDecision(reviewAdmission{inputs: inputs}, func() error {
+				return s.lineup.builder.WhileReviewState(state, func() error {
+					return s.whileAdmissionSnapshot(reviewAdmission{snapshot: job.snapshot, inventory: job.inventory}, func() error {
+						s.impactMu.Lock()
+						defer s.impactMu.Unlock()
+						install()
+						return nil
+					})
 				})
 			})
-		})
-	}, w)
+		}, w)
+	}
 	if !installed {
 		cancel()
 		return
@@ -343,7 +352,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 				case <-watcherCtx.Done():
 					return
 				case <-ticker.C:
-					if !s.impactCurrent(job) {
+					if !s.impactCurrent(job) || (automatic && !s.impactGateCurrent(watcherCtx)) {
 						cancel()
 						return
 					}
@@ -358,15 +367,20 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 				job.response.Total = total
 			}
 		})
-		result, err := run(ctx, request)
-		current := s.impactCurrent(job)
+		if automatic && !s.impactGateCurrent(ctx) {
+			cancel()
+		}
+		var result dispatcharr.ImpactResult
+		err := ctx.Err()
+		if err == nil {
+			result, err = run(ctx, request)
+		}
+		current := s.impactCurrent(job) && (!automatic || s.impactGateCurrent(parent))
 		rows := []supplementalImpactRow{}
 		if err == nil {
 			rows = compareSupplementalImpactExports(draft, snapshot.identityStreams, decisions, primary, result, conn.Fingerprint(), beforeExport, proposedExport)
 		}
 		publish := func() error {
-			s.impactMu.Lock()
-			defer s.impactMu.Unlock()
 			if s.impact != job || job.response.State != "running" {
 				return nil
 			}
@@ -389,14 +403,20 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 			return nil
 		}
 		published := false
-		if err == nil && current {
+		if err == nil && current && automatic {
+			published = s.whileImpactGate(ctx, func() { _ = publish() })
+		} else if err == nil && current {
 			// Same configuration → evidence/guide → builder → review/inventory →
 			// impact ordering as durable saves. No stale callback can publish a
 			// successful result between its currentness check and a newer save.
 			published = s.saveWhileCurrent(conn, config, func() error {
 				return s.commitAdmittedDecision(reviewAdmission{inputs: job.inputs}, func() error {
 					return s.lineup.builder.WhileReviewState(job.state, func() error {
-						return s.whileAdmissionSnapshot(reviewAdmission{snapshot: job.snapshot, inventory: job.inventory}, publish)
+						return s.whileAdmissionSnapshot(reviewAdmission{snapshot: job.snapshot, inventory: job.inventory}, func() error {
+							s.impactMu.Lock()
+							defer s.impactMu.Unlock()
+							return publish()
+						})
 					})
 				})
 			}, httptest.NewRecorder())

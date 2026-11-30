@@ -142,6 +142,7 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 		revision := s.impactDirty
 		phaseContext, phaseCancel := context.WithCancel(ctx)
 		s.cache.impactPhaseCancel = phaseCancel
+		s.cache.impactPhaseContext = phaseContext
 		s.impactLifecycle = "preparing"
 		s.impactMu.Unlock()
 		for attempt := 0; attempt < 2; attempt++ {
