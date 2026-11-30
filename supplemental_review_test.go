@@ -327,8 +327,8 @@ func TestSupplementalImpactPrimaryCoverageMatchesQueueAndKeepsConflicts(t *testi
 		{Name: "Uncovered extra", ID: 5, AccountID: 6, Fingerprint: "uncovered"},
 	}
 	primary := map[string]builder.MatchDecision{
-		"physical":     {ChannelID: c.ID, Decision: "confirmed", StreamFingerprint: "physical", StreamName: "Confirmed physical"},
-		"literal":      {ChannelID: c.ID, Decision: "denied", StreamFingerprint: "other-physical", StreamName: "Denied literal"},
+		"physical":     {ChannelID: c.ID, DispatcharrFingerprint: "conn", Decision: "confirmed", StreamFingerprint: "physical", StreamName: "Confirmed physical"},
+		"literal":      {ChannelID: c.ID, DispatcharrFingerprint: "conn", Decision: "denied", StreamFingerprint: "other-physical", StreamName: "Denied literal"},
 		"other-target": {ChannelID: "another-target", Decision: "denied", StreamFingerprint: "other", StreamName: "Uncovered extra"},
 	}
 	result := dispatcharr.ImpactResult{Proposed: []dispatcharr.ImpactMatch{{Category: "Uncategorized", EntryIndex: 0, Name: "Canonical", Number: "1", Names: []string{"Confirmed physical", "Denied literal", "Uncovered extra"}}}}

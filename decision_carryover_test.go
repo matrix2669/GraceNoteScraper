@@ -33,8 +33,8 @@ func TestSupplementalCarryoverImpactUsesLiteralCurrentName(t *testing.T) {
 			// Missing literal names must still warn on a confirmation.
 			if choice == "confirmed" {
 				rows = compareSupplementalImpact(draft, nil, svc.SupplementalDecisions("source"), nil, result, "conn")
-				if len(rows) != 1 || len(rows[0].Missed) != 1 {
-					t.Fatalf("missing name hidden: %+v", rows)
+				if len(rows) != 1 || len(rows[0].Unavailable) != 1 || rows[0].Unavailable[0] != d.StreamName || len(rows[0].Missed) != 0 || len(rows[0].Recheck) != 0 {
+					t.Fatalf("missing name must be a nonblocking coverage warning: %+v", rows)
 				}
 			}
 		})
