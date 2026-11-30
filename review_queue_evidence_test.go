@@ -148,7 +148,7 @@ func TestSupplementalGateCannotAdoptSupersedingGeneration(t *testing.T) {
 }
 
 func TestSupplementalGateAtomicInstallationRejectsSupersedingMutation(t *testing.T) {
-	for _, mutation := range []string{"undo", "decision", "inventory"} {
+	for _, mutation := range []string{"undo", "decision", "inventory", "completed-impact"} {
 		t.Run(mutation, func(t *testing.T) {
 			s, _ := supplementalServerFixture(t)
 			api := s.client.(*fakeDispatcharrAPI)
@@ -174,6 +174,10 @@ func TestSupplementalGateAtomicInstallationRejectsSupersedingMutation(t *testing
 					if err := s.lineup.builder.SetTMDBDisposition(cfg.Fingerprint(), "complete", time.Now()); err != nil {
 						t.Fatal(err)
 					}
+				case "completed-impact":
+					s.impactMu.Lock()
+					s.impactCompleted = &supplementalImpactJob{response: supplementalImpactResponse{State: "complete"}}
+					s.impactMu.Unlock()
 				case "inventory":
 					conn, _ := s.config.Get()
 					s.cache.observe(conn.Fingerprint(), nil)

@@ -307,7 +307,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 					defer s.impactMu.Unlock()
 					if automatic {
 						gate, ok := r.Context().Value(impactQueueGateKey{}).(impactQueueGate)
-						if !ok || gate.revision != s.impactDirty || s.impactRefreshes > 0 || s.impactLifecycle == "check-needed" || r.Context().Err() != nil {
+						if !ok || gate.revision != s.impactDirty || gate.generation.impact != s.queueImpactLocked() || s.impactRefreshes > 0 || s.impactLifecycle == "check-needed" || r.Context().Err() != nil {
 							return builder.ErrStaleReview
 						}
 					}

@@ -38,15 +38,21 @@ func (s *dispatcharrServer) queueGeneration() reviewQueueGeneration {
 	// A completed comparison can introduce extra/conflict cards without a
 	// durable mutation. Its immutable publication is part of the union input.
 	s.impactMu.Lock()
+	impact := s.queueImpactLocked()
+	s.impactMu.Unlock()
+	return reviewQueueGeneration{inputs, state, names, derived, reset, impact}
+}
+
+// Caller holds impactMu. Completed job rows are immutable after publication.
+func (s *dispatcharrServer) queueImpactLocked() *supplementalImpactJob {
 	impact := s.impactCompleted
 	if impact == nil {
 		impact = s.impact
 	}
 	if impact != nil && impact.response.State != "complete" {
-		impact = nil
+		return nil
 	}
-	s.impactMu.Unlock()
-	return reviewQueueGeneration{inputs, state, names, derived, reset, impact}
+	return impact
 }
 
 func queueEvidenceResponse(response dispatcharrReviewResponse) dispatcharrReviewResponse {
