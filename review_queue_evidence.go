@@ -17,6 +17,7 @@ type reviewQueueState struct {
 	queueProjection        func()                   // actual full union projection instrumentation
 	beforeImpactPublish    func(context.CancelFunc) // deterministic completion fixture seam
 	beforeImpactInstall    func()                   // deterministic gate-to-install fixture seam
+	beforeImpactAdmission  func()                   // deterministic debounce-to-admission fixture seam
 	impactGate             *impactQueueGate         // guarded by impactMu
 	impactPhaseCancel      context.CancelFunc       // guarded by impactMu
 	impactPhaseContext     context.Context          // guarded by impactMu

@@ -160,7 +160,16 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 					break quiet
 				}
 			}
+			if before := s.cache.beforeImpactAdmission; before != nil {
+				before()
+			}
 			s.impactMu.Lock()
+			// A buffered wake can describe the revision already sampled after
+			// the quiet period. Only a newly queued revision gets an attempt.
+			if s.impactDirty == revision || s.impactLifecycle != "queued" {
+				s.impactMu.Unlock()
+				continue
+			}
 			revision = s.impactDirty
 			fromDecision := s.cache.impactDecisionRevision == revision
 			s.impactMu.Unlock()
