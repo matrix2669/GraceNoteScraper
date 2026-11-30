@@ -79,3 +79,36 @@ func TestDefaultExportNamesDoNotMergeOrSplitConsumerTargets(t *testing.T) {
 		t.Fatal("override silently displaced another target's visible default")
 	}
 }
+
+func TestDefaultExportEastQualifierMatrix(t *testing.T) {
+	for _, tc := range []struct {
+		raw, want, override string
+		regions             []string
+	}{
+		{raw: "Discovery - East", want: "Discovery"},
+		{raw: "truTV (East)", want: "truTV"},
+		{raw: "Food Network – East", want: "Food Network"},
+		{raw: "BBC America — East", want: "BBC America"},
+		{raw: "News East", want: "News East"},
+		{raw: "East Coast News", want: "East Coast News"},
+		{raw: "Showtime 2 West", want: "Showtime 2 West"},
+		{raw: "Discovery - East", want: "Discovery (East)", override: "Discovery (East)"},
+		{raw: "Discovery - East", want: "Discovery", regions: []string{"east"}},
+		{raw: "Discovery - East", want: "Discovery - East", regions: []string{"west"}},
+		{raw: "Discovery - East", want: "Discovery - East", regions: []string{"east", "west"}},
+	} {
+		c := DraftChannel{ID: "row", StationID: "56905", Name: "DSCHD", CallSign: "DSCHD", Included: true, CustomName: tc.override,
+			AliasEvidence: []AliasEvidence{{Value: tc.raw, Sources: []string{"prismcast-network-catalog"}, Methods: []string{"exact station id"}}}}
+		for _, feed := range tc.regions {
+			c.ServiceEvidence = append(c.ServiceEvidence, ServiceIdentityEvidence{RootStationID: c.StationID, Value: tc.raw, ServiceFamily: tc.raw,
+				SourceID: "prismcast-network-catalog", SourceRowID: "fixture", SourceRevision: "fixture", Feed: feed})
+		}
+		d := &Draft{Channels: []DraftChannel{c}}
+		if err := attachCustomNameSignatures(d); err != nil {
+			t.Fatal(err)
+		}
+		if d.Channels[0].EffectiveExportName != tc.want {
+			t.Fatalf("%q, feeds %v: got %q want %q", tc.raw, tc.regions, d.Channels[0].EffectiveExportName, tc.want)
+		}
+	}
+}
