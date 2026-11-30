@@ -187,7 +187,7 @@ func (s *dispatcharrServer) whileImpactGate(ctx context.Context, action func()) 
 
 // Called by the canonical owner at the original gate-to-worker handoff. The
 // phase context cancels canonical work immediately when Undo defers the check.
-func (s *dispatcharrServer) canonicalQueueLease(parent context.Context, revision uint64) (context.Context, func() bool, func(context.Context, reviewAdmission, string, string, func()) bool, func() bool) {
+func (s *dispatcharrServer) canonicalQueueLease(parent context.Context, revision uint64) (context.Context, func() bool, func(context.Context, reviewAdmission, string, string, func()) bool, func(bool) bool) {
 	s.impactMu.Lock()
 	phase := s.cache.impactPhaseContext
 	s.impactMu.Unlock()
@@ -213,8 +213,13 @@ func (s *dispatcharrServer) canonicalQueueLease(parent context.Context, revision
 			successor.generation.canonical = s.currentCanonicalQueueProofLocked()
 		})
 	}
-	handoff := func() bool {
-		if !valid || successor.generation != s.queueGeneration() {
+	handoff := func(ready bool) (retained bool) {
+		defer func() {
+			if !retained && phase != nil {
+				s.finishImpactPhase(phase)
+			}
+		}()
+		if !ready || !valid || successor.generation != s.queueGeneration() {
 			return false
 		}
 		s.impactMu.Lock()
@@ -228,6 +233,18 @@ func (s *dispatcharrServer) canonicalQueueLease(parent context.Context, revision
 		return true
 	}
 	return ctx, current, publish, handoff
+}
+
+func (s *dispatcharrServer) finishImpactPhase(phase context.Context) {
+	s.impactMu.Lock()
+	defer s.impactMu.Unlock()
+	if s.cache.impactPhaseContext != phase {
+		return
+	}
+	s.cache.impactPhaseCancel()
+	s.cache.impactPhaseCancel = nil
+	s.cache.impactPhaseContext = nil
+	s.cache.canonicalHandoff = nil
 }
 
 // A worker must prepare against the queue that admitted it as well as recheck

@@ -200,12 +200,7 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 			case <-time.After(750 * time.Millisecond):
 			}
 		}
-		phaseCancel()
-		s.impactMu.Lock()
-		s.cache.impactPhaseCancel = nil
-		s.cache.impactPhaseContext = nil
-		s.cache.canonicalHandoff = nil
-		s.impactMu.Unlock()
+		s.finishImpactPhase(phaseContext)
 	}
 }
 
