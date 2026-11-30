@@ -3659,8 +3659,8 @@
           if (review && impact) review.supplementalImpact=acceptSupplementalImpact(impact,owner,observationRead);
           workflowRemote.dispatch = review;
           const terminalChanged=impact?.state==='complete' && (previousImpact?.state!=='complete' || previousImpact?.id!==impact.id);
-          if (terminalChanged) beginReviewProgress('results',owner);
           if (terminalChanged || ['checking-queue','queued','preparing','running'].includes(review?.supplementalImpact?.state)) scheduleValidationPoll();
+          if (terminalChanged) beginReviewProgress('results',owner);
           workflowRemote.dispatchReady = !!workflowRemote.dispatch;
           if (impact?.state==='waiting-cards' && reviewQueueFacts().empty && !dispatchBusy &&
               !pendingAlternativeReviews.length && !els.alternativeDialog.hasAttribute('open')) {
