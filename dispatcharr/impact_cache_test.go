@@ -3,6 +3,8 @@ package dispatcharr
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+
 	"reflect"
 	"strings"
 	"testing"
@@ -90,5 +92,70 @@ func TestImpactCacheBoundsAndStalePublication(t *testing.T) {
 	cache.remember(context.Background(), now, value)
 	if _, rows := cache.snapshot(two); len(rows) != 1 || !reflect.DeepEqual(rows[safe], []string{"small"}) {
 		t.Fatal("over-budget row not skipped or valid small row missing")
+	}
+}
+
+func TestImpactCacheRetainsEarlierPassForSameInventory(t *testing.T) {
+	cache := &ImpactCache{}
+	streams := []ImpactStream{{Name: "same stream inventory"}}
+	gen, _ := cache.snapshot(streams)
+	first, second := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	result := func(key string, names []string) impactWireResult {
+		return impactWireResult{Baseline: []impactWireMatch{{CacheKey: key, ImpactMatch: ImpactMatch{Names: names}}}}
+	}
+	cache.remember(context.Background(), gen, result(first, []string{"first phase"}))
+	_, before := cache.snapshot(streams)
+	cache.remember(context.Background(), gen, result(second, []string{"second phase"}))
+	_, after := cache.snapshot(streams)
+	if len(after) != 2 || !reflect.DeepEqual(after[first], []string{"first phase"}) || !reflect.DeepEqual(after[second], []string{"second phase"}) {
+		t.Fatalf("later phase evicted useful exact results for unchanged streams: %v", after)
+	}
+	if len(before) != 1 || before[second] != nil {
+		t.Fatal("published cache map was mutated in place")
+	}
+}
+
+func TestImpactCacheKeepsNewestRowsWithinLimit(t *testing.T) {
+	cache := &ImpactCache{}
+	streams := []ImpactStream{{Name: "fixture"}}
+	gen, _ := cache.snapshot(streams)
+	old := make([]impactWireMatch, impactCacheRows)
+	for i := range old {
+		old[i] = impactWireMatch{CacheKey: fmt.Sprintf("%064x", i)}
+	}
+	cache.remember(context.Background(), gen, impactWireResult{Baseline: old})
+	newest := strings.Repeat("f", 64)
+	cache.remember(context.Background(), gen, impactWireResult{Proposed: []impactWireMatch{{CacheKey: newest}}})
+	_, rows := cache.snapshot(streams)
+	if _, ok := rows[newest]; !ok || len(rows) != impactCacheRows {
+		t.Fatalf("newest row missing or wrong limit: len=%d newest=%t", len(rows), ok)
+	}
+}
+
+func TestImpactCacheAlternatingRunnerRequests(t *testing.T) {
+	ctx := context.Background()
+	streams := []ImpactStream{{Name: "US| Example One HD", GroupName: "US| News"}, {Name: "US| Example Two HD", GroupName: "US| News"}}
+	request := func(name string) ImpactRequest {
+		lineup := fmt.Sprintf(`{"categories":{"US| News":[{"name":%q,"number":101}]}}`, name)
+		return ImpactRequest{Country: "US", Streams: streams, Baseline: lineup, Proposed: lineup}
+	}
+	cache := &ImpactCache{}
+	a, b := request("Example One"), request("Example Two")
+	want, err := CheckSupplementalImpact(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []ImpactRequest{a, b} {
+		if _, err = cache.Check(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, rows := cache.snapshot(streams)
+	if len(rows) != 2 {
+		t.Fatalf("expected two reusable real runner row results, got %d", len(rows))
+	}
+	got, err := cache.Check(ctx, a)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("cached return to original inputs changed the proof: %v %+v %+v", err, got, want)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"sort"
 	"sync"
 )
 
@@ -76,35 +77,48 @@ func (c *ImpactCache) remember(ctx context.Context, generation uint64, result im
 	if c == nil || ctx.Err() != nil {
 		return
 	}
+	// New rows take priority. Preserve useful exact rows from earlier passes
+	// against the same inventory rather than discarding the entire last map.
 	rows := make(map[string][]string)
 	used := 0
+	add := func(key string, names []string, clone bool) {
+		if len(key) != 64 || len(rows) >= impactCacheRows || used >= impactCacheBytes {
+			return
+		}
+		if _, exists := rows[key]; exists {
+			return
+		}
+		cost := len(key) + 64
+		for _, name := range names {
+			cost += len(name) + 16
+			if cost > impactCacheBytes-used {
+				return
+			}
+		}
+		if clone {
+			// The result is returned to callers, so the cache needs its own slice.
+			names = append(make([]string, 0, len(names)), names...)
+		}
+		rows[key] = names
+		used += cost
+	}
 	for _, phase := range [][]impactWireMatch{result.Baseline, result.Proposed} {
 		for _, row := range phase {
-			if len(rows) >= impactCacheRows || used >= impactCacheBytes {
-				break
-			}
-			if len(row.CacheKey) != 64 {
-				continue
-			}
-			if _, exists := rows[row.CacheKey]; exists {
-				continue
-			}
-			cost := len(row.CacheKey) + 64
-			for _, name := range row.Names {
-				cost += len(name) + 16
-			}
-			if cost > impactCacheBytes-used {
-				continue
-			}
-			names := make([]string, len(row.Names))
-			copy(names, row.Names) // callers may mutate their result slices.
-			rows[row.CacheKey] = names
-			used += cost
+			add(row.CacheKey, row.Names, true)
 		}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if generation == c.generation && ctx.Err() == nil {
-		c.rows = rows
+	if generation != c.generation || ctx.Err() != nil {
+		return
 	}
+	keys := make([]string, 0, len(c.rows))
+	for key := range c.rows {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys) // deterministic retention at the budget boundary
+	for _, key := range keys {
+		add(key, c.rows[key], false) // previous published slices are immutable
+	}
+	c.rows = rows
 }
