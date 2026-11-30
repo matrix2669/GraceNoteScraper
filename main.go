@@ -1391,25 +1391,6 @@ func fixDeadImageURLs(programs []guide.Program) {
 
 // resolves channel logos from the tv-logo/tv-logos repo,
 // replacing dead Gracenote icon URLs with verified GitHub-hosted PNGs.
-// rewriteImageURLs routes every image URL through the local /img proxy.
-func rewriteImageURLs(baseURL string, channels []guide.Channel, lineup []guide.LineupPosition, programs []guide.Program) {
-	proxy := strings.TrimRight(baseURL, "/") + "/img?url="
-	rewrite := func(u string) string {
-		if u == "" {
-			return ""
-		}
-		return proxy + neturl.QueryEscape(u)
-	}
-	for i := range channels {
-		channels[i].IconURL = stationLogoForOutput(baseURL, channels[i].ID, channels[i].IconURL)
-	}
-	for i := range lineup {
-		lineup[i].LogoURL = stationLogoForOutput(baseURL, lineup[i].StationID, lineup[i].LogoURL)
-	}
-	for i := range programs {
-		programs[i].IconSrc = rewrite(programs[i].IconSrc)
-		for j := range programs[i].Images {
-			programs[i].Images[j].URL = rewrite(programs[i].Images[j].URL)
-		}
-	}
+func enrichChannelIcons(client *tvlogo.Client, channels []guide.Channel) {
+	resolveChannelIconsWithFallback(client, channels)
 }

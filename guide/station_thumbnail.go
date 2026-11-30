@@ -25,3 +25,13 @@ func StationThumbnailURL(stationID, raw string) string {
 	}
 	return "https://" + gracenoteLogoHost + u.Path
 }
+
+// DirectStationLogo is an optional output capability. Without the logo
+// feature, consumers retain their existing proxy behavior.
+func (c Channel) DirectStationLogo() string {
+	return StationThumbnailURL(c.ID, c.IconURL)
+}
+
+func (p LineupPosition) DirectStationLogo() string {
+	return StationThumbnailURL(p.StationID, p.LogoURL)
+}

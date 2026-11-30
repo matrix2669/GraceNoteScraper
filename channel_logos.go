@@ -39,7 +39,7 @@ func propagateChannelLogos(channels []guide.Channel, lineup []guide.LineupPositi
 	}
 }
 
-func enrichChannelIcons(client *tvlogo.Client, channels []guide.Channel) {
+func resolveChannelIconsWithFallback(client *tvlogo.Client, channels []guide.Channel) {
 	verified, fallback := 0, 0
 	for i := range channels {
 		ch := &channels[i]
@@ -56,4 +56,27 @@ func enrichChannelIcons(client *tvlogo.Client, channels []guide.Channel) {
 		}
 	}
 	log.Printf("TV logos: resolved %d/%d from tv-logos; %d Gracenote fallbacks", verified, len(channels), fallback)
+}
+
+// rewriteImageURLs routes every image URL through the local /img proxy.
+func rewriteImageURLs(baseURL string, channels []guide.Channel, lineup []guide.LineupPosition, programs []guide.Program) {
+	proxy := strings.TrimRight(baseURL, "/") + "/img?url="
+	rewrite := func(u string) string {
+		if u == "" {
+			return ""
+		}
+		return proxy + url.QueryEscape(u)
+	}
+	for i := range channels {
+		channels[i].IconURL = stationLogoForOutput(baseURL, channels[i].ID, channels[i].IconURL)
+	}
+	for i := range lineup {
+		lineup[i].LogoURL = stationLogoForOutput(baseURL, lineup[i].StationID, lineup[i].LogoURL)
+	}
+	for i := range programs {
+		programs[i].IconSrc = rewrite(programs[i].IconSrc)
+		for j := range programs[i].Images {
+			programs[i].Images[j].URL = rewrite(programs[i].Images[j].URL)
+		}
+	}
 }
