@@ -104,7 +104,7 @@ func (s *dispatcharrServer) removeMissingReviewChoice(w http.ResponseWriter, r *
 	}
 	// Use the same captured draft and absence logic as the warning. Neither a
 	// provider request nor a fresh matching pass is needed to remove it.
-	draft, ok := s.buildCapturedImpactDraft(w, r, snapshot, cfg, inputs, state)
+	draft, ok := s.buildCapturedChoiceDraft(w, r, snapshot, cfg, inputs, state, nil)
 	if !ok {
 		return
 	}

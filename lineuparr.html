@@ -1404,7 +1404,7 @@
       };
     }
 
-    async function loadMatchReview(force = false, interactive = true, requestedLimit = matchReviewLimit, recoverValidation = false) {
+    async function loadMatchReview(force = false, interactive = true, requestedLimit = matchReviewLimit, recoverValidation = false, quiet = false) {
       if (!draft || !dispatchConfig?.configured || pendingDecisions.size || (interactive && dispatchBusy) || (force && builderResetPending)) {
         if (interactive) showMessage(!draft ? 'Load the lineup before reviewing streams.' : !dispatchConfig?.configured ? 'Connect Dispatcharr before reviewing streams.' : reviewActionBlock('', '', true) || 'Review is waiting for the current operation.');
         return false;
@@ -1418,7 +1418,7 @@
       const revision = decisionRevision;
       const epoch = dispatchReviewEpoch;
       const publicationOwner=publicationViewSnapshot();
-      const progress = beginReviewProgress('proposals', publicationOwner);
+      const progress = quiet ? null : beginReviewProgress('proposals', publicationOwner);
       let observationRead=validationReadSnapshot(publicationOwner);
       const stopProgress = force ? startMatchProgress() : () => {};
       if (interactive) {
@@ -1965,7 +1965,7 @@
       return [...(matchActionState.states || new Map()).values()].some(action => action.state === 'uncertain' && (action.source === draft?.sourceFingerprint || action.job?.sent && !action.job.terminal));
     }
 
-    async function reconcileMatchActionStates(review) {
+    async function reconcileMatchActionStates(review, retryTransient = false) {
       let refreshAdmission = false;
       for (const [key, action] of matchActionState.states || []) {
         if (action.state !== 'uncertain') continue;
@@ -1984,8 +1984,26 @@
           cancel(); continue;
         }
         const receiptTimeoutMs = 5000;
-        if (job?.receiptPending) {await job.receiptPending; continue;}
-        const read = api(`/api/lineuparr/dispatcharr/decision?operation=${encodeURIComponent(action.operation)}`, {reviewDeadline:receiptTimeoutMs});
+        const retryable = error => (error.status === 409 && error.message === 'A save or stream refresh is still running; check saved state again') ||
+          [429,502,503,504].includes(error.status) || error.uncertain || error.name === 'TypeError';
+        if (job?.receiptPending) {
+          try {await job.receiptPending; continue;}
+          catch (error) {if (!retryTransient || !current() || !retryable(error)) throw error;}
+        }
+        const read = (async () => {
+          // An explicit recovery may outlast a transient busy reply. Retry
+          // only the same receipt GET, never retry or change the original POST.
+          const delays = retryTransient ? [250,750,1500] : [];
+          for (let attempt=0;;attempt++) {
+            if (!current()) return null;
+            try {
+              return await api(`/api/lineuparr/dispatcharr/decision?operation=${encodeURIComponent(action.operation)}`, {cache:'no-store',reviewDeadline:receiptTimeoutMs});
+            } catch (error) {
+              if (!retryable(error) || attempt === delays.length || !current()) throw error;
+              await new Promise(resolve=>setTimeout(resolve,delays[attempt]));
+            }
+          }
+        })();
         if (job) job.receiptPending = read;
         let receipt;
         try {receipt = await read;}
@@ -2009,10 +2027,10 @@
     async function recoverMatchActions() {
       if (dispatchBusy || recoverMatchActions.pending) { showMessage('Wait for the current review operation, then check saved state.'); return; }
       const ownedLogicalJobs = pendingDecisions.size > 0;
-      recoverMatchActions.pending = true; renderMatchRecovery(); showMessage('Checking saved state…');
+      recoverMatchActions.pending = true; recoverMatchActions.failure = ''; renderMatchRecovery(); showMessage('Checking saved state…');
       let checked = false;
       try {
-        await reconcileMatchActionStates(null);
+        await reconcileMatchActionStates(null,true);
         checked = !hasUncertainMatchActions();
         // Logical jobs own the queue until their ordinary UI completion paths
         // finish. Never replace admission/epochs beneath accepted later choices.
@@ -2026,7 +2044,10 @@
         await reloadDraft();
         await loadMatchReview(false, true);
         if (checked) showMessage('Save state checked. Current choices are shown below.');
-      } catch (error) { showMessage(checked ? `Save state checked. Could not update the current view: ${error.message}` : `Save not yet verified. Check saved state. ${error.message}`, true); }
+      } catch (error) {
+        if (!checked) recoverMatchActions.failure='Could not verify the earlier choice. Other actions are paused to avoid conflicting writes. Reload this page to see the saved review, or check again.';
+        showMessage(checked ? `Save state checked. Could not update the current view: ${error.message}` : `Save not yet verified. ${error.message}`, true);
+      }
       finally {
         recoverMatchActions.pending = false;
         renderMatchReview(); setDispatchControls(); renderGuidedWorkflow();
@@ -2052,6 +2073,7 @@
       if (!uncertain.length) return;
       els.matchReview.hidden = false;
       panel.append(emptyMessage(`${uncertain.length} save acknowledgement(s) need checking. Recovery remains available even when the proposal is on another page.`));
+      if (recoverMatchActions.failure) panel.append(emptyMessage(recoverMatchActions.failure));
       const check = document.createElement('button'); check.type = 'button'; check.textContent = 'Check saved state';
       check.disabled = dispatchBusy || !!recoverMatchActions.pending;
       if (recoverMatchActions.pending) check.textContent = 'Checking saved state…';
@@ -2600,6 +2622,7 @@
       const epoch=++dispatchReviewEpoch;
       decisionRevision++;
       clearTimeout(matchReconcileTimer);
+      if (missing) scheduleWorkflowRefresh();
       showMessage(missing ? 'Removing missing confirmation…' : 'Undoing match review…');
       if (typeof clearReviewProgress === 'function') clearReviewProgress();
       dispatchBusy = true; setDispatchControls(); renderGuidedWorkflow();
@@ -2609,7 +2632,7 @@
           method:'DELETE', headers:{'Content-Type':'application/json'}, body:JSON.stringify(missing ? {missing:{channelId:missing.channelId,name:missing.name,proof:missing.proof}} : {key})
         });
         if (!current()) return;
-        if (result?.saved !== true) throw new Error('Undo was not acknowledged');
+        if (result?.saved !== true) throw new Error(missing ? 'Removal was not acknowledged' : 'Undo was not acknowledged');
         if (missing && matchReview?.coverage) {
           matchReview.coverage={...matchReview.coverage,missingConfirmations:matchReview.coverage.missingConfirmations.filter(item=>item.proof!==missing.proof)};
         }
@@ -2629,18 +2652,20 @@
       } finally {
         if (current()) {
           decisionRevision++;
-          workflowRemote.dispatch = null;
-          workflowRemote.dispatchReady = false;
+          workflowRemote.dispatch = missing ? matchReview : null;
+          workflowRemote.dispatchReady = !!workflowRemote.dispatch;
           dispatchBusy = false;
           renderMatchReview(); setDispatchControls(); renderGuidedWorkflow();
-          // The next Undo waits only for its DELETE acknowledgement, not for
-          // draft/review reads. Consecutive replies share one cached refresh.
+          // Further removals and undos wait only for their own DELETE. A
+          // removal reconciles draft/export signatures and offers silently,
+          // without the extra workflow read normally triggered by renderAll.
           matchReconcileTimer=setTimeout(async()=>{
             const revision=decisionRevision;
-            try {await reloadDraft(epoch,revision);}
+            try {await reloadDraft(epoch,revision,!missing);}
             catch(error) {if(current() && revision===decisionRevision) showMessage(`Could not reload the draft: ${error.message}`,true);}
             if (!current() || revision!==decisionRevision || pendingDecisions.size || dispatchBusy) return;
-            if (await loadMatchReview(false,false)) {
+            const refreshed = missing ? await loadMatchReview(false,false,matchReviewLimit,false,true) : await loadMatchReview(false,false);
+            if (refreshed) {
               if (!current() || revision!==decisionRevision) return;
               undoReviewPending=false;
               renderMatchReview();
@@ -2690,18 +2715,18 @@
     }
 
     let draftRequest = 0;
-    async function reloadDraft(expectedEpoch = null, expectedRevision = decisionRevision) {
+    async function reloadDraft(expectedEpoch = null, expectedRevision = decisionRevision, refreshWorkflow = true) {
       const request = ++draftRequest, owner=publicationViewSnapshot(), transition=publicationTransitionRevision;
       const next = await api('/api/lineuparr/draft');
       if (!samePublicationView(owner) || transition!==publicationTransitionRevision || request !== draftRequest || expectedRevision !== decisionRevision || (expectedEpoch !== null && expectedEpoch !== dispatchReviewEpoch)) return false;
       if (draft && (draft.sourceFingerprint!==next.sourceFingerprint || (draft.resetGeneration??null)!==(next.resetGeneration??null))) retirePublicationView();
       draft = next;
-      renderAll();
+      renderAll(refreshWorkflow);
       void refreshResetRecovery();
       return true;
     }
 
-    function renderAll() {
+    function renderAll(refreshWorkflow = true) {
       els.providerName.textContent = draft.providerName;
       els.providerMeta.textContent = `${draft.postalCode} · ${draft.lineupId}`;
       els.providerCard.hidden = false;
@@ -2717,7 +2742,7 @@
       renderGuidedWorkflow();
       renderPublishedSnapshot();
       refreshExportSummary();
-      scheduleWorkflowRefresh(0);
+      if (refreshWorkflow) scheduleWorkflowRefresh(0);
     }
 
     let matchInputSignature = null;

@@ -400,6 +400,12 @@ func (s *dispatcharrServer) automaticImpactSnapshotCurrent(snapshot dispatcharrM
 }
 
 func (s *dispatcharrServer) buildCapturedImpactDraft(w http.ResponseWriter, r *http.Request, snapshot dispatcharrMatchSnapshot, config appconfig.Config, inputs reviewInputsRevision, state string) (*builder.Draft, bool) {
+	return s.buildCapturedChoiceDraft(w, r, snapshot, config, inputs, state, s.lineup.automaticProjection)
+}
+
+// A missing-warning proof uses channel identity and inclusion, not the
+// automatic export projection. Passing nil keeps that work off the save path.
+func (s *dispatcharrServer) buildCapturedChoiceDraft(w http.ResponseWriter, r *http.Request, snapshot dispatcharrMatchSnapshot, config appconfig.Config, inputs reviewInputsRevision, state string, project func(*builder.Draft, appconfig.Config)) (*builder.Draft, bool) {
 	s.lineup.draftMu.Lock()
 	defer s.lineup.draftMu.Unlock()
 	draft, err := s.lineup.builder.BuildCaptured(r.Context(), builder.LineupContext{SourceFingerprint: config.Fingerprint(), Country: config.Gracenote.Country, PostalCode: config.Gracenote.PostalCode, ProviderName: config.Gracenote.ProviderName, LineupID: config.Gracenote.LineupID}, copyReviewInputs(snapshot.reviewInputs), snapshot.reviewSources)
@@ -414,8 +420,8 @@ func (s *dispatcharrServer) buildCapturedImpactDraft(w http.ResponseWriter, r *h
 	draft.SourceFingerprint = config.Fingerprint()
 	draft.ResetGeneration = s.lineup.builder.ResetGeneration()
 	draft.PublicationGeneration = s.lineup.builder.PublicationGeneration()
-	if s.lineup.automaticProjection != nil {
-		s.lineup.automaticProjection(draft, config)
+	if project != nil {
+		project(draft, config)
 		if inputs != s.lineup.reviewInputsRevision() || state != s.lineup.builder.ReviewStateToken() {
 			http.Error(w, "Review changed while projecting captured inputs", 409)
 			return nil, false
