@@ -67,9 +67,14 @@ const code=part('    async function loadMatchReview(', '    async function clear
  await page.evaluate(()=>stopTimers());
  // Even if the user clicks during a scope change, the definite 409 causes one
  // cached review GET after the queue settles, never a duplicate decision POST.
- await page.evaluate(()=>reset([candidate('stale-offer','supplemental')],1,'idle'));
+ for (const [origin, error] of [
+  ['supplemental', 'Supplemental proposal is no longer current; reload review'],
+  [undefined, 'match candidate is no longer current; reload match review'],
+  [undefined, 'review changed; preview affiliate exclusions again'],
+ ]) {
+ await page.evaluate(origin=>reset([candidate('stale-offer',origin)],1,'idle'),origin);
  await page.locator('#match-list .confirm-button').click();await take('decision');
- await page.evaluate(()=>{const request=requests.splice(requests.findIndex(r=>r.options?.method==='POST'),1)[0];request.reject(Object.assign(new Error('Supplemental proposal is no longer current; reload review'),{status:409}));});
+ await page.evaluate(error=>{const request=requests.splice(requests.findIndex(r=>r.options?.method==='POST'),1)[0];request.reject(Object.assign(new Error(error),{status:409}));},error);
  await page.waitForFunction(()=>pendingDecisions.size===0);
  assert.equal(await page.locator('#match-list .confirm-button').isDisabled(),true);
  await take('review');
@@ -78,6 +83,7 @@ const code=part('    async function loadMatchReview(', '    async function clear
  await page.waitForFunction(()=>!dispatchBusy&&document.querySelector('#match-list>.match-card')?.dataset.key==='fresh-offer');
  assert.equal(await page.evaluate(()=>requests.some(r=>r.options?.method==='POST')),false);
  await page.evaluate(()=>stopTimers());
+ }
  // Successful terminal zero reconciliation; real conflicts remain incomplete.
  for(const conflict of [false,true]){await page.evaluate(()=>{reset();fixture.scheduleValidationPoll()});await take('impact');await respond('impact',{state:'complete',unresolved:conflict,rows:[]});await take('review');await checkBar('Loading review results…');const terminal=await model();terminal.supplementalImpact={state:'complete',unresolved:conflict,rows:conflict?[{channelNumber:'1',channelName:'Fixture',protectedConflicts:[{name:'Saved'}]}]:[]};await respond('review',terminal);await page.waitForFunction(()=>document.getElementById('supplemental-impact-progress').hidden);assert.equal(await step(),!conflict);if(conflict){assert.match(await page.locator('#supplemental-impact-results').textContent(),/Saved confirmation conflict/);assert.match(await status.textContent(),/No proposals left.*unresolved matching differences/);assert.equal(await page.locator('#match-reload').isVisible(),false)}}
  // Authoritative review can contain a newer active lifecycle, even with repeated opaque ID.
@@ -133,6 +139,14 @@ const code=part('    async function loadMatchReview(', '    async function clear
  assert.deepEqual(await page.locator('#match-list>.match-card').evaluateAll(cards=>cards.map(card=>card.dataset.key)),['workflow-keep']);
  assert.equal(await page.evaluate(()=>Object.hasOwn(matchReview.decisionTokens,'workflow-revoked')),false);
  assert.equal(await page.evaluate(()=>requests.length),0,'a surviving offer does not require another read');
+ // Current offers also rotate before background validation has finished.
+ await page.evaluate(()=>reset([candidate('preparing-revoked'),candidate('preparing-keep')],2,'running'));
+ await startWorkflow();
+ await respond('review',await model(await page.evaluate(()=>[candidate('preparing-keep')]),1,'preparing'));
+ await page.evaluate(()=>workflowCall);
+ assert.deepEqual(await page.locator('#match-list>.match-card').evaluateAll(cards=>cards.map(card=>card.dataset.key)),['preparing-keep']);
+ assert.equal(await page.evaluate(()=>Object.hasOwn(matchReview.decisionTokens,'preparing-revoked')),false);
+ await page.evaluate(()=>stopTimers());
  // Authoritative terminal zero reconciles without another fetch; old status cannot revive it.
  for(const older of ['success','failure']){await page.evaluate(()=>{reset();fixture.scheduleValidationPoll()});await take('impact');await page.evaluate(()=>{window.heldStatus=requests.splice(requests.findIndex(r=>r.path.endsWith('/supplemental-impact')),1)[0]});await startWorkflow();await respond('review',await model([],0,'complete'));await page.evaluate(()=>workflowCall);assert.equal(await step(),true);assert.equal(await bar.isVisible(),false);await page.evaluate(older=>older==='success'?heldStatus.resolve({state:'running',rows:[]}):heldStatus.reject(Error('Old status unavailable')),older);await page.waitForTimeout(20);assert.equal(await step(),true);assert.equal(await bar.isVisible(),false);assert.equal(await page.evaluate(()=>requests.length),0)}
  // Failed/skipped workflow refills expose recovery; terminal repeats preserve it until explicit retry.

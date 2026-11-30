@@ -1634,9 +1634,12 @@
       workflowRemote.dispatch=matchReview;
     }
     async function reconcileWorkflowReview(review, owner, read) {
+      const state = review?.supplementalImpact?.state;
+      const active = ['queued','preparing','running'].includes(state);
       if (!matchReview || !Array.isArray(matchReview.candidates) || pendingDecisions.size || els.alternativeDialog.hasAttribute('open') ||
-          !['complete','idle'].includes(review?.supplementalImpact?.state) ||
+          (!active && !['complete','idle'].includes(state)) ||
           read.request !== validationAcceptedRead || read.editRevision !== localEditRevision || !samePublicationView(owner)) return;
+      if (active && (dispatchBusy || !matchReview.candidates.length || !review.operationScope)) return;
       const sameOffer = key => !!review.decisionTokens?.[key] && review.decisionTokens[key] === matchReview.decisionTokens?.[key];
       if (matchReview.candidates.length && (!review.operationScope ||
           (matchReview.operationScope === review.operationScope && matchReview.candidates.every(candidate =>
@@ -1645,6 +1648,15 @@
       // owned load/retry instead of starting a second refill or poll loop.
       const latest=mergeSupplementalReview(review);
       const facts=reviewQueueFacts(latest);
+      // A background name check can already rotate review admissions while it
+      // is still preparing. Reconcile visible offers without stopping its poll.
+      if (active) {
+        if (facts.valid && !(latest.candidateCount === 0 && latest.candidates.length)) {
+          updateReviewQueue(latest);
+          renderMatchReview();
+        }
+        return;
+      }
       const existing=ownsReviewProgress() ? reviewProgress : null;
       if (existing) existing.pollRequest=null;
       clearTimeout(validationPollTimer);
@@ -2182,7 +2194,11 @@
           else {const error=new Error('Save not yet verified. Check saved state.'); error.uncertain=true; throw error;}
         } catch (error) {
           if (!error.uncertain) {
-            if (error.status === 409 && error.message === 'Supplemental proposal is no longer current; reload review') {
+            if (error.status === 409 && [
+              'Supplemental proposal is no longer current; reload review',
+              'match candidate is no longer current; reload match review',
+              'review changed; preview affiliate exclusions again',
+            ].includes(error.message)) {
               // A definite pre-save rejection must not be replayed. Re-admit
               // the current page only after all queued choices have settled.
               recoverMatchActions.refreshAdmission = true;

@@ -420,6 +420,9 @@ func (s *dispatcharrServer) handleSupplementalDecision(w http.ResponseWriter, r 
 				if err := write(); err != nil {
 					return err
 				}
+				if current.State == "offered" {
+					s.retireOverlappingPrimaryOffersLocked(rows)
+				}
 				current.State, current.Decision = "saved", choice
 				current.Members = nil
 				for _, d := range rows {

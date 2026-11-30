@@ -670,6 +670,7 @@ func (s *dispatcharrServer) buildReview(w http.ResponseWriter, r *http.Request, 
 		}
 		matches.All = kept
 	}
+	matches.All = filterPreviouslyReviewedSupplemental(matches.All, draft, lineupConfig.Fingerprint(), dispatchConfig.Fingerprint(), s.lineup.builder.SupplementalDecisions(lineupConfig.Fingerprint()))
 	for i := range matches.All {
 		c := &matches.All[i]
 		channel := builderChannelIdentity(draft, c.ChannelID)
