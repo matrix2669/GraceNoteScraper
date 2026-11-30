@@ -79,23 +79,73 @@ func (s *Service) ProjectCustomNames(draft *Draft, fingerprint string) error {
 }
 
 func attachCustomNameSignatures(draft *Draft) error {
-	shared, conflicts := sharedCustomNameGroups(draft.Channels), customNameConflicts(draft.Channels)
-	customized := false
+	fields := projectedExportNames(draft.Channels)
+	customized, changed := false, false
 	for i := range draft.Channels {
-		c := &draft.Channels[i]
-		c.CustomNameShared, c.CustomNameConflict = shared[c.ID], conflicts[c.ID]
+		c, names := &draft.Channels[i], fields[i]
+		c.DefaultExportName, c.EffectiveExportName = names.defaultName, names.effective
+		c.CustomNameShared, c.CustomNameConflict = names.shared, names.conflict
 		customized = customized || c.CustomName != ""
+		changed = changed || c.Included && names.effective != c.Name
 	}
-	if !customized {
-		return nil
+	if customized {
+		draft.CustomizationSignature = customizationSignature(draft.Channels)
 	}
-	draft.CustomizationSignature = customizationSignature(draft.Channels)
-	signatures, err := SignExport(ExportCustomizedDraft(draft))
-	if err != nil {
-		return err
+	if changed || customized {
+		signatures, err := SignExport(ExportCustomizedDraft(draft))
+		if err != nil {
+			return err
+		}
+		draft.ExportSignatures = signatures
 	}
-	draft.ExportSignatures = signatures
 	return nil
+}
+
+type projectedExportName struct {
+	defaultName, effective string
+	shared, conflict       bool
+}
+
+func projectedExportNames(channels []DraftChannel) []projectedExportName {
+	shared, conflicts := sharedCustomNameGroups(channels), customNameConflicts(channels)
+	fields := make([]projectedExportName, len(channels))
+	suggested := make([]string, len(channels))
+	baseCounts, defaultCounts, savedCounts := map[string]int{}, map[string]int{}, map[string]int{}
+	for i, c := range channels {
+		suggested[i] = defaultExportLabel(c)
+		if c.Included {
+			raw, label := customNameKey(c.Name), customNameKey(suggested[i])
+			baseCounts[raw]++
+			if !shared[c.ID] {
+				defaultCounts[label]++
+			}
+			if c.CustomName != "" && !conflicts[c.ID] {
+				savedCounts[customNameKey(c.CustomName)]++
+			}
+		}
+	}
+	for i, c := range channels {
+		label, key := suggested[i], customNameKey(suggested[i])
+		reservedByBase := baseCounts[key]
+		reservedBySaved := savedCounts[key]
+		if c.Included {
+			if key == customNameKey(c.Name) {
+				reservedByBase--
+			}
+			if c.CustomName != "" && key == customNameKey(c.CustomName) && !conflicts[c.ID] {
+				reservedBySaved--
+			}
+		}
+		if shared[c.ID] || reservedByBase > 0 || reservedBySaved > 0 || defaultCounts[key] > 1 {
+			label = c.Name
+		}
+		f := projectedExportName{label, label, shared[c.ID], conflicts[c.ID]}
+		if c.CustomName != "" && !f.conflict {
+			f.effective = c.CustomName
+		}
+		fields[i] = f
+	}
+	return fields
 }
 
 func customNameConflicts(channels []DraftChannel) map[string]bool {
@@ -153,6 +203,13 @@ func ValidateCustomChannelName(draft *Draft, channelID, proposed string) error {
 			if name != "" && name != channels[i].Name && sharedCustomNameGroups(channels)[channelID] {
 				return errors.New("this channel shares the same export name and group with another channel; resolve the duplicate before renaming")
 			}
+			if name != "" && name != channels[i].CustomName {
+				for j, other := range projectedExportNames(channels) {
+					if i != j && channels[j].Included && customNameKey(name) == customNameKey(other.effective) {
+						return errors.New("another lineup channel already uses that name")
+					}
+				}
+			}
 			channels[i].CustomName = name
 			if customNameConflicts(channels)[channelID] {
 				return errors.New("another lineup channel already uses that name")
@@ -166,17 +223,18 @@ func ValidateCustomChannelName(draft *Draft, channelID, proposed string) error {
 // Work on a separate export copy. The canonical identity used by matching,
 // saved decisions, display evidence and XMLTV is not changed.
 func exportDisplayChannels(draft []DraftChannel) []DraftChannel {
-	conflicts := customNameConflicts(draft)
+	names := projectedExportNames(draft)
 	channels := append([]DraftChannel(nil), draft...)
 	for i := range channels {
 		ch := &channels[i]
-		if ch.CustomName == "" || ch.CustomName == ch.Name || conflicts[ch.ID] {
+		effective := names[i].effective
+		if effective == ch.Name {
 			continue
 		}
 		if ch.Name != "" && !containsFold(ch.Aliases, ch.Name) {
 			ch.Aliases = append(append([]string(nil), ch.Aliases...), ch.Name)
 		}
-		ch.Name = ch.CustomName
+		ch.Name = effective
 	}
 	return channels
 }

@@ -106,6 +106,8 @@ type DraftChannel struct {
 	PlacementID              string               `json:"placementId,omitempty"`
 	Number                   string               `json:"number"`
 	Name                     string               `json:"name"`
+	DefaultExportName        string               `json:"defaultExportName,omitempty"`
+	EffectiveExportName      string               `json:"effectiveExportName,omitempty"`
 	CustomName               string               `json:"customName,omitempty"`
 	CustomNameConflict       bool                 `json:"customNameConflict,omitempty"`
 	CustomNameShared         bool                 `json:"customNameShared,omitempty"`

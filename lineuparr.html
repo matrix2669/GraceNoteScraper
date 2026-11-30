@@ -2976,59 +2976,13 @@
     }
 
     function descriptiveChannelName(channel) {
-      const callSign = String(channel.callSign || '').trim();
-      const rejected = new Set([callSign, channel.stationId, channel.placementId, channel.number,
-        `${channel.number || ''} ${callSign}`].map(value => String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, '')).filter(Boolean));
-      const valid = value => {
-        value=String(value||'').trim();
-        return value && !rejected.has(value.toLowerCase().replace(/[^a-z0-9]+/g,'')) && !/^\d+$/.test(value);
-      };
-      // Match review_display.go: eligible exact-station supplemental descriptors
-      // first, then a single current service family, then current source name.
-      for (const evidence of channel.supplementalEvidence || [])
-        if (evidence.rootStationId===channel.stationId && valid(evidence.value)) return String(valid(evidence.presentationName) ? evidence.presentationName : evidence.value).trim();
-      const families=new Set((channel.serviceEvidence||[]).filter(e=>e.rootStationId===channel.stationId && e.serviceFamily && e.sourceId && e.sourceRowId && e.sourceRevision && (channel.aliasEvidence||[]).some(a=>a.value===e.value && (a.sources||[]).includes(e.sourceId))).map(e=>e.serviceFamily));
-      if (families.size===1 && valid([...families][0])) return [...families][0];
-      if (valid(channel.name) && !String(channel.nameSource||'').toLowerCase().startsWith('dispatcharr') && !equivalentChannelNames(channel.name,callSign)) return String(channel.name).trim();
-      let best='',score=0;
-      for (const alias of channel.aliasEvidence||[]) {
-        const methods=(alias.methods||[]).join(' ').toLowerCase();
-        const sources=(alias.sources||[]).map(v=>String(v).trim().toLowerCase());
-        if (/historical|position id|event callsign/.test(methods) || !valid(alias.value) || String(alias.value).toLowerCase()===callSign.toLowerCase()) continue;
-        const external=sources.some(source=>source&&source!=='gracenote'&&!source.startsWith('dispatcharr'));
-        if (!external && !/affiliate/.test(methods)) continue;
-        let weight=external?1:0;
-        if (/exact/.test(methods)&&/station id/.test(methods)) weight=3;
-        if ((channel.serviceEvidence||[]).some(e=>e.rootStationId===channel.stationId&&e.value===alias.value&&e.bindingKind==='station-id-catalog-v1')) weight=3;
-        if (weight>score) {best=String(alias.value).trim();score=weight;}
-      }
-      if (best) return best;
-      return valid(channel.affiliate)?String(channel.affiliate).trim():String(channel.name||'').trim();
+      return String(channel.defaultExportName || channel.name || channel.callSign || channel.number || '').trim();
     }
     window.lineuparrDescriptiveChannelName = descriptiveChannelName;
 
-    function verifiedChannelRegion(channel) {
-      const regions = new Set((channel.serviceEvidence || []).filter(evidence =>
-        evidence.rootStationId === channel.stationId && evidence.serviceFamily && evidence.sourceId && evidence.sourceRowId && evidence.sourceRevision &&
-        (channel.aliasEvidence || []).some(alias => alias.value === evidence.value && (alias.sources || []).includes(evidence.sourceId))
-      ).map(evidence => String(evidence.feed || '').toLowerCase()).filter(region => ['east','west','pacific'].includes(region)));
-      return regions.size === 1 ? [...regions][0] : regions.size > 1 ? 'conflicting' : '';
-    }
-
-    function defaultChannelDisplayName(channel) {
-      let friendly = descriptiveChannelName(channel) || String(channel.callSign || '').trim() || String(channel.name || '').trim() || String(channel.number || '').trim();
-      const region = verifiedChannelRegion(channel);
-      // Some catalog labels carry a delimited East qualifier but no separate feed flag.
-      // Suppress it for display only; leave conflicting or known non-East feeds alone.
-      if (!region || region === 'east') friendly = friendly.replace(/\s+(?:[-–—]\s*East|\(East\))\s*$/i, '').trim();
-      if (region === 'west' && !/\b(east|west|eastern|western|pacific)\b/i.test(friendly)) friendly = `${friendly} West`;
-      if (region === 'pacific' && !/\b(pacific|west|western)\b/i.test(friendly)) friendly = `${friendly} Pacific`;
-      return friendly;
-    }
-
     function canonicalChannelDisplayName(channel) {
       const callSign = String(channel.callSign || '').trim();
-      const friendly = channel.customName && !channel.customNameConflict ? channel.customName : defaultChannelDisplayName(channel);
+      const friendly = String(channel.effectiveExportName || descriptiveChannelName(channel)).trim();
       return callSign && !equivalentChannelNames(callSign, friendly) ? `${friendly} (${callSign})` : friendly;
     }
 
@@ -3041,7 +2995,7 @@
         if (visibility === 'included' && !channel.included) return false;
         if (visibility === 'excluded' && channel.included) return false;
         if (!query) return true;
-        return [channel.number, channel.name, channel.customName, channel.callSign, channel.affiliate, ...(channel.aliases || [])].join(' ').toLowerCase().includes(query);
+        return [channel.number, channel.name, channel.customName, channel.effectiveExportName, channel.callSign, channel.affiliate, ...(channel.aliases || [])].join(' ').toLowerCase().includes(query);
       });
       visible.sort(channelSortComparator(els.sortOrder.value));
       return visible;
@@ -3109,17 +3063,17 @@
       copy.append(name, meta, badges);
       const customizeName = document.createElement('div'); customizeName.className = 'channel-custom-name';
       const nameInput = document.createElement('input'); nameInput.type = 'text';
-      const suggestedName = defaultChannelDisplayName(channel);
+      const suggestedName = descriptiveChannelName(channel);
       const savedName = channel.customName || '';
       nameInput.maxLength = 255; nameInput.value = savedName || suggestedName;
-      nameInput.title = 'The suggested editor name is not applied until you save it. Run Preview Stream Match before applying a renamed lineup: the new name can change matches and does not rename existing Dispatcharr channels.';
+      nameInput.title = 'The displayed default is used in new lineup exports unless you save a different name. Run Preview Stream Match before applying a lineup with new names: new names can change matches and do not rename existing Dispatcharr channels.';
 
       nameInput.setAttribute('aria-label', `Custom lineup name for ${channel.callSign || channel.name}`);
       const saveName = document.createElement('button'); saveName.type = 'button'; saveName.textContent = 'Save name';
       const resetName = document.createElement('button'); resetName.type = 'button'; resetName.textContent = 'Reset name';
       const refreshNameActions = () => {
         const value = nameInput.value.trim();
-        const unchanged = savedName ? value === savedName : !value || value === String(channel.name || '').trim();
+        const unchanged = savedName ? value === savedName : !value || value === suggestedName;
         saveName.disabled = saving || pendingChannelSaves > 0 || channel.customNameShared || unchanged;
         resetName.disabled = saving || pendingChannelSaves > 0 || !channel.customName;
       };
@@ -3141,7 +3095,7 @@
       customizeName.append(nameInput, saveName, resetName);
       if (channel.customNameShared || channel.customNameConflict) {
         const warning = document.createElement('span'); warning.className = 'name-conflict';
-        warning.textContent = channel.customNameShared ? 'Shared channel name and group. Resolve the duplicate before renaming.' : 'Name conflicts with another channel; export keeps the original name.';
+        warning.textContent = channel.customNameShared ? 'Shared channel name and group. Resolve the duplicate before renaming.' : 'Saved name conflicts with another channel; export uses the default name.';
         customizeName.append(warning);
       }
       copy.append(customizeName);
@@ -3320,8 +3274,11 @@
         if ('category' in patch) localExportChanges.add('categories');
         if ('customName' in patch) {
           channel.customName = saved.customName || '';
-          channel.customNameConflict = false;
           localExportChanges.add('aliases');
+        }
+        if ('customName' in patch || 'category' in patch || 'included' in patch) {
+          try { await reloadDraft(); } catch (_) { /* Save succeeded; the next refresh will reconcile display names. */ }
+          if (!samePublicationView(editOwner)) return false;
         }
         workflowProgress.customizationSignature = '';
         renderGuidedWorkflow();
