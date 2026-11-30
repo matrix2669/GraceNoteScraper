@@ -1263,7 +1263,7 @@
         if (epoch !== dispatchReviewEpoch) return;
         dispatchConfig = config;
         renderDispatchConfig();
-        if (dispatchConfig.configured && draft && !dispatchBusy) loadMatchReview(false,true,matchReviewLimit,true);
+        if (dispatchConfig.configured && draft && !dispatchBusy) loadMatchReview(false,true,matchReviewLimit);
       } catch (error) {
         if (epoch !== dispatchReviewEpoch) return;
         els.dispatchLoading.replaceChildren(emptyMessage(error.message));
@@ -1431,7 +1431,6 @@
       try {
         const query = new URLSearchParams({limit: String(requestedLimit)});
         if (force) query.set('refresh', 'true');
-        if (recoverValidation && !force) query.set('recoverValidation','true');
         let review = await api(`/api/lineuparr/dispatcharr/review?${query}`);
         if (requestNumber !== matchReviewRequest || revision !== decisionRevision || epoch !== dispatchReviewEpoch || !samePublicationView(publicationOwner)) return;
         if (review.supplemental) review = mergeSupplementalReview(review);
@@ -1447,6 +1446,8 @@
         if (requestNumber !== matchReviewRequest || revision !== decisionRevision || epoch !== dispatchReviewEpoch || !samePublicationView(publicationOwner)) return;
         if (refreshAdmission) {
           observationRead=validationReadSnapshot(publicationOwner);
+          query.delete('refresh');
+          query.delete('recoverValidation');
           review = await api(`/api/lineuparr/dispatcharr/review?${query}`);
           if (requestNumber !== matchReviewRequest || revision !== decisionRevision || epoch !== dispatchReviewEpoch || !samePublicationView(publicationOwner)) return;
           if (review.supplemental) review = mergeSupplementalReview(review);
@@ -1646,7 +1647,7 @@
       const state = review?.supplementalImpact?.state;
       const active = ['checking-queue','queued','preparing','running'].includes(state);
       if (!matchReview || !Array.isArray(matchReview.candidates) || pendingDecisions.size || els.alternativeDialog.hasAttribute('open') ||
-          (!active && !['complete','idle'].includes(state)) ||
+          (!active && !['complete','idle','waiting-cards'].includes(state)) ||
           read.request !== validationAcceptedRead || read.editRevision !== localEditRevision || !samePublicationView(owner)) return;
       if (active && (dispatchBusy || !matchReview.candidates.length || !review.operationScope)) return;
       const sameOffer = key => !!review.decisionTokens?.[key] && review.decisionTokens[key] === matchReview.decisionTokens?.[key];
@@ -1657,6 +1658,9 @@
       // owned load/retry instead of starting a second refill or poll loop.
       const latest=mergeSupplementalReview(review);
       const facts=reviewQueueFacts(latest);
+      // A waiting-cards result cannot prove an empty queue. Do not erase
+      // existing offers when two read paths momentarily disagree.
+      if (state==='waiting-cards' && (!facts.valid || facts.zero)) return;
       // A background name check can already rotate review admissions while it
       // is still preparing. Reconcile visible offers without stopping its poll.
       if (active) {
@@ -1705,7 +1709,7 @@
           !dispatchConfig?.configured || pendingDecisions.size || hasUncertainMatchActions() ||
           els.alternativeDialog?.hasAttribute('open') || !reviewQueueFacts().zero ||
           matchReview?.reviewStatus !== 'current' || matchReview.supplemental?.complete === false) return false;
-      if (['checking-queue','queued','preparing','running','refresh-required'].includes(result?.state)) return false;
+      if (['checking-queue','queued','preparing','running','refresh-required','waiting-cards'].includes(result?.state)) return false;
       return result?.state!=='complete' || !!result?.unresolved ||
         !!result?.findingsStale || (ownsReviewProgress() && !!reviewProgress.error);
     }
@@ -1765,10 +1769,10 @@
       let text='';
       let loading=false;
       if (result.state==='refresh-required' || matchReview?.reviewStatus==='refresh-required') text='Refresh streams to rebuild the current review.';
-      else if (result.state==='waiting-cards' && !facts.zero) text='Review remaining proposals before the final check.';
-      else if (['check-needed','waiting-cards','idle'].includes(result.state) && facts.zero) text='No proposals left to Confirm or Deny. Run Final check when you’re ready.';
-      else if (result.state==='check-needed') text='Review any remaining proposals before the final check.';
-      else if (failed || !facts.valid) text='Saved-choice validation is unavailable. Reload review to retry.';
+      else if (result.state==='waiting-cards') text=facts.empty ? 'Proposals are waiting. Reload review if the cards do not appear.' : 'Review remaining proposals before the final check.';
+      else if (['check-needed','idle'].includes(result.state) && facts.zero) text='No proposals left to Confirm or Deny. Run Final check when you’re ready.';
+      else if (result.state==='check-needed' || (active && facts.valid && !facts.empty)) text='Review any remaining proposals before the final check.';
+      else if (failed || !facts.valid) text='Saved-choice validation is unavailable. Reload review to update proposals, then run Final check when no proposals remain.';
       else if (!writes && facts.empty && token && !token.error) {
         loading=true; text=token.phase==='results' ? 'Loading review results…' : 'Loading review proposals…';
       } else if (!writes && facts.zero && active && !token?.error) {
@@ -1781,7 +1785,7 @@
       renderReviewBoundaryStatus(result);
       renderFinalReviewButton(result);
       const reload = document.getElementById('match-reload');
-      if (reload) reload.hidden = (!failed || result.state==='check-needed') && facts.valid && !token?.error && !(typeof loadMatchReview === 'function' && loadMatchReview.failed);
+      if (reload) reload.hidden = !(result.state==='waiting-cards' && facts.empty) && (!failed || result.state==='check-needed') && facts.valid && !token?.error && !(typeof loadMatchReview === 'function' && loadMatchReview.failed);
       const report=document.getElementById('supplemental-impact-findings');
       const summary=document.getElementById('supplemental-impact-summary');
       const container=document.getElementById('supplemental-impact-results');container.replaceChildren();
@@ -1838,14 +1842,14 @@
       const exportStatus=document.getElementById('export-review-status');
       const notice=document.getElementById('supplemental-publication-notice');
       if (exportStatus) {
-        const active=['checking-queue','queued','preparing','running'].includes(result?.state);
+        const active=reviewQueueFacts().zero && ['checking-queue','queued','preparing','running'].includes(result?.state);
         const failure=['failed','stale','unknown','cancelled','check-needed'].includes(result?.state);
         const writes=pendingDecisions.size>0 || hasUncertainMatchActions();
         exportStatus.textContent = writes
           ? (hasUncertainMatchActions()
             ? `A saved choice is still being verified${active ? '; review checks are still running' : ''}. Generation will be available when the choice is settled and publishes current saved choices.`
             : `Choices are saving${active ? '; review checks are still running' : ''}. Generation will be available when choices settle and publishes current saved choices.`)
-          : failure ? 'Review checks could not be confirmed. Reload review to retry; generating publishes current saved choices.'
+          : failure ? 'Review checks could not be confirmed. Reload review to update proposals; run Final check once none remain. Generating publishes current saved choices.'
           : active ? 'Review checks are still running. Generating now publishes the current saved choices.' : '';
       }
       if (notice) {
@@ -1878,6 +1882,13 @@
           renderSupplementalImpact(result,owner);
           if (['checking-queue','queued','preparing','running'].includes(result.state)) scheduleValidationPoll();
           if (workflowRemote.dispatch) workflowRemote.dispatch.supplementalImpact=result;
+          if (result.state==='waiting-cards' && reviewQueueFacts().empty && !dispatchBusy &&
+              !pendingAlternativeReviews.length && !els.alternativeDialog.hasAttribute('open')) {
+            // The server found proposals even though the visible queue is
+            // empty. Reconcile the cached page once, not the matcher.
+            renderMatchReview();
+            await loadMatchReview(false,false,undefined,false,true);
+          }
           if (['complete','idle'].includes(result.state) && !pendingDecisions.size) {
             const terminalRead=validationReadSnapshot(owner);
             const latest=mergeSupplementalReview(await api(`/api/lineuparr/dispatcharr/review?limit=${matchReviewLimit}`));
@@ -2041,8 +2052,9 @@
           scheduleDecisionDraftRefresh();
           return;
         }
-        await reloadDraft();
+        await reloadDraft(dispatchReviewEpoch,decisionRevision,false,{});
         await loadMatchReview(false, true);
+        scheduleWorkflowRefresh();
         if (checked) showMessage('Save state checked. Current choices are shown below.');
       } catch (error) {
         if (!checked) recoverMatchActions.failure='Could not verify the earlier choice. Other actions are paused to avoid conflicting writes. Reload this page to see the saved review, or check again.';
@@ -2129,6 +2141,8 @@
       if (!candidates.length) {
         const message = hasMore
           ? 'Current review page is complete. Load more to continue.'
+          : matchReview.supplementalImpact?.state==='waiting-cards' ? 'Proposals are waiting, but the cards are not displayed yet.'
+          : matchReview.reviewStatus === 'refresh-required' ? 'The review is not current. Refresh streams to see proposals.'
           : 'No current proposals remain. Unmatched streams stay unchanged.';
         els.matchList.append(emptyMessage(message));
       }
@@ -2381,14 +2395,22 @@
         matchReconcileTimer = null;
         if (pendingDecisions.size || dispatchBusy || epoch !== dispatchReviewEpoch) return;
         const revision = decisionRevision;
-        try { await reloadDraft(epoch, revision); }
+        const reviewReconcile={};
+        try { await reloadDraft(epoch,revision,false,reviewReconcile); }
         catch (error) {
           if (epoch === dispatchReviewEpoch && revision === decisionRevision) showMessage(`Could not update the draft after review: ${error.message}`, true);
         }
         if (epoch === dispatchReviewEpoch && revision === decisionRevision) {
+          if (reviewReconcile.changed) recoverMatchActions.refreshAdmission=true;
           if (recoverMatchActions.refreshAdmission) {
             if (!pendingAlternativeReviews.length && !els.alternativeDialog.hasAttribute('open')) {
-              recoverMatchActions.refreshAdmission=false; await loadMatchReview(false, true);
+              recoverMatchActions.refreshAdmission=false;
+              if (reviewReconcile.changed) {
+                await loadMatchReview(false,false,matchReviewLimit,false,true);
+                scheduleWorkflowRefresh();
+                return;
+              }
+              await loadMatchReview(false, true);
             } else if ([...(matchActionState.states || new Map()).values()].some(action => action.needsAdmission)) {
               // Refresh only admission after a not-saved receipt in a popup.
               // Retain the active page, popup backlog and every accepted payload.
@@ -2461,7 +2483,6 @@
       const ownsJob = () => matchActionState(key).job?.proposalOwner === proposalOwner;
       const ownsProposal = item => item.key === key && item.reviewDecisionOwner?.id === proposalOwner.id && item.reviewDecisionOwner.source === source && item.reviewDecisionOwner.epoch === decisionEpoch;
       const ownsHistory = () => (matchReview?.decisions || []).some(ownsProposal);
-      matchReview.supplementalImpact={...matchReview.supplementalImpact,state:'checking-queue',message:'Saved choices will be validated after remaining cards are cleared.'};
       const optimistic = {key, decision, reviewDecisionOwner:proposalOwner, origin:candidate.origin, targetFeed:candidate.targetFeed, streamFeeds:candidate.streamFeeds, identityConflicts:candidate.identityConflicts, channelId:candidate.channelId, channelNumber:candidate.channelNumber, channelName:candidate.channelName, channelDisplayName:candidate.channelDisplayName, channelCallSign:candidate.channelCallSign, streamName:candidate.alias, streamNames:candidate.streamNames, m3uAccountIds:candidate.m3uAccountIds, constituents:candidate.constituents, streamCount:candidate.streamCount, score:candidate.maximumScore};
       beginMatchDecision(key);
       matchReview = {
@@ -2661,7 +2682,7 @@
           // without the extra workflow read normally triggered by renderAll.
           matchReconcileTimer=setTimeout(async()=>{
             const revision=decisionRevision;
-            try {await reloadDraft(epoch,revision,!missing);}
+            try {await reloadDraft(epoch,revision,!missing,{});}
             catch(error) {if(current() && revision===decisionRevision) showMessage(`Could not reload the draft: ${error.message}`,true);}
             if (!current() || revision!==decisionRevision || pendingDecisions.size || dispatchBusy) return;
             const refreshed = missing ? await loadMatchReview(false,false,matchReviewLimit,false,true) : await loadMatchReview(false,false);
@@ -2715,25 +2736,26 @@
     }
 
     let draftRequest = 0;
-    async function reloadDraft(expectedEpoch = null, expectedRevision = decisionRevision, refreshWorkflow = true) {
+    async function reloadDraft(expectedEpoch = null, expectedRevision = decisionRevision, refreshWorkflow = true, reviewReconcile = null) {
       const request = ++draftRequest, owner=publicationViewSnapshot(), transition=publicationTransitionRevision;
       const next = await api('/api/lineuparr/draft');
       if (!samePublicationView(owner) || transition!==publicationTransitionRevision || request !== draftRequest || expectedRevision !== decisionRevision || (expectedEpoch !== null && expectedEpoch !== dispatchReviewEpoch)) return false;
-      if (draft && (draft.sourceFingerprint!==next.sourceFingerprint || (draft.resetGeneration??null)!==(next.resetGeneration??null))) retirePublicationView();
+      const viewChanged = draft && (draft.sourceFingerprint!==next.sourceFingerprint || (draft.resetGeneration??null)!==(next.resetGeneration??null));
+      if (viewChanged) retirePublicationView();
       draft = next;
-      renderAll(refreshWorkflow);
+      renderAll(refreshWorkflow,viewChanged ? null : reviewReconcile);
       void refreshResetRecovery();
       return true;
     }
 
-    function renderAll(refreshWorkflow = true) {
+    function renderAll(refreshWorkflow = true, reviewReconcile = null) {
       els.providerName.textContent = draft.providerName;
       els.providerMeta.textContent = `${draft.postalCode} · ${draft.lineupId}`;
       els.providerCard.hidden = false;
       els.stats.hidden = false;
       els.sourcePanel.hidden = false;
       els.toolbar.hidden = false;
-      renderSummary();
+      renderSummary(reviewReconcile);
       renderSources();
       renderCategoryOptions();
       renderViewMode();
@@ -2746,7 +2768,7 @@
     }
 
     let matchInputSignature = null;
-    function invalidateChangedMatchInputs() {
+    function invalidateChangedMatchInputs(reviewReconcile = null) {
       function pendingReviewProposal(candidate) {
         const owner = candidate?.reviewDecisionOwner;
         if (!owner) return false;
@@ -2761,6 +2783,14 @@
         c.id, c.name, c.number,
         (c.aliasEvidence || []).filter(e => (e.sources || []).some(s => s !== 'dispatcharr-confirmed' && s !== 'dispatcharr-denied' && s !== 'dispatcharr-supplemental')).map(e => e.value).sort()
       ]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
+      if (reviewReconcile && matchInputSignature !== null && signature !== matchInputSignature) {
+        // A choice write already owns this draft read. Keep its current cards
+        // until the cached review confirms whether its offers actually changed.
+        // Advancing the epoch here would cancel that very reconciliation.
+        matchInputSignature=signature;
+        reviewReconcile.changed=true;
+        return;
+      }
       if (matchInputSignature !== null && signature !== matchInputSignature) {
         ++dispatchReviewEpoch;
         ++matchReviewRequest;
@@ -2793,8 +2823,8 @@
       matchInputSignature = signature;
     }
 
-    function renderSummary() {
-      invalidateChangedMatchInputs();
+    function renderSummary(reviewReconcile = null) {
+      invalidateChangedMatchInputs(reviewReconcile);
       const includedChannels = draft.channels.filter(channel => channel.included);
       const categorized = includedChannels.filter(channel => channel.category !== 'Uncategorized').length;
       els.included.textContent = includedChannels.length.toLocaleString();
@@ -3622,13 +3652,20 @@
         if (epoch !== dispatchReviewEpoch || revision !== decisionRevision || !samePublicationView(owner)) return;
         if (workflowRemote.dispatchConfig?.configured) {
           const observationRead=validationReadSnapshot(owner);
-          const review = await optionalAPI('/api/lineuparr/dispatcharr/review?limit=1');
+          const impact = await optionalAPI('/api/lineuparr/dispatcharr/supplemental-impact');
+          const review = workflowRemote.dispatch || matchReview;
           if (epoch !== dispatchReviewEpoch || revision !== decisionRevision || !samePublicationView(owner)) return;
-          if (review) review.supplementalImpact=acceptSupplementalImpact(review.supplementalImpact,owner,observationRead);
+          const previousImpact=review?.supplementalImpact;
+          if (review && impact) review.supplementalImpact=acceptSupplementalImpact(impact,owner,observationRead);
           workflowRemote.dispatch = review;
-          if (['checking-queue','queued','preparing','running'].includes(review?.supplementalImpact?.state)) scheduleValidationPoll();
+          const terminalChanged=impact?.state==='complete' && (previousImpact?.state!=='complete' || previousImpact?.id!==impact.id);
+          if (terminalChanged || ['checking-queue','queued','preparing','running'].includes(review?.supplementalImpact?.state)) scheduleValidationPoll();
+          if (terminalChanged) beginReviewProgress('results',owner);
           workflowRemote.dispatchReady = !!workflowRemote.dispatch;
-          await reconcileWorkflowReview(review,owner,observationRead);
+          if (impact?.state==='waiting-cards' && reviewQueueFacts().empty && !dispatchBusy &&
+              !pendingAlternativeReviews.length && !els.alternativeDialog.hasAttribute('open')) {
+            await loadMatchReview(false,false,undefined,false,true);
+          }
           renderSupplementalImpact(review?.supplementalImpact,owner);
         } else if (workflowRemote.dispatchConfig) {
           workflowRemote.dispatch = null; workflowRemote.dispatchReady = true;
@@ -3991,7 +4028,7 @@
     });
     document.getElementById('builder-reset').addEventListener('click', () => resetBuilder());
     document.getElementById('builder-reset-undo').addEventListener('click', () => resetBuilder(true));
-    document.getElementById('match-reload').addEventListener('click',()=>loadMatchReview(false,true,matchReviewLimit,true));
+    document.getElementById('match-reload').addEventListener('click',()=>loadMatchReview(false,true,matchReviewLimit));
     document.getElementById('match-final-check').addEventListener('click',runFinalReviewCheck);
     els.dispatchRefresh.addEventListener('click', async () => { if (await loadMatchReview(true)) await reloadDraft(); });
     els.dispatchDisconnect.addEventListener('click', disconnectDispatch);

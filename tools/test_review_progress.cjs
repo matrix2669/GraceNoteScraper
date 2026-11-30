@@ -5,19 +5,21 @@ process.on('beforeExit',()=>{if(!complete&&!failed){console.error('REVIEW_PROGRE
 if(process.env.REVIEW_PROGRESS_PROBE==='beforeExit'){}else if(process.env.REVIEW_PROGRESS_PROBE==='watchdog'){setInterval(()=>{},1000)}else{
 const {chromium}=require('playwright');const html=fs.readFileSync('lineuparr.html','utf8');
 const part=(a,b)=>{const i=html.indexOf(a),j=html.indexOf(b,i);assert.ok(i>=0&&j>i,a);return html.slice(i,j)};
-const code=part('    async function loadMatchReview(', '    async function clearDecision(')+part('    async function clearDecision(', '    function setDispatchControls(')+part('    function setDispatchControls(', '    function showConfirmedMatches(')+part('    function invalidateDispatchReview(', '    async function loadDispatchConfig(')+part('    async function loadWorkflowStatus()', '    function renderGuidedWorkflow()')+part("    document.getElementById('match-reload').addEventListener(", "    els.dispatchRefresh.addEventListener(");
+const code=part('    async function loadMatchReview(', '    async function clearDecision(')+part('    async function clearDecision(', '    function setDispatchControls(')+part('    function setDispatchControls(', '    function showConfirmedMatches(')+part('    function invalidateDispatchReview(', '    async function loadDispatchConfig(')+part('    async function loadDispatchConfig(', '    function renderDispatchConfig(')+part('    async function loadDraft(', '    let draftRequest =')+part('    async function loadWorkflowStatus()', '    function renderGuidedWorkflow()')+part("    document.getElementById('match-reload').addEventListener(", "    els.dispatchRefresh.addEventListener(") +
+ part('    let draftRequest =','    function renderAll(').replace('async function reloadDraft(', 'async function productionDraftReload(') +
+ part('    let matchInputSignature =','    function renderSummary(');
 (async()=>{const browser=await chromium.launch({headless:true,channel:process.env.PLAYWRIGHT_CHANNEL||undefined});try{
  const page=await browser.newPage();await page.route('**/*',r=>r.abort());page.on('pageerror',e=>{throw e});await page.setContent(html.replace(/<script>[\s\S]*?<\/script>/g,''));
  await page.evaluate(code=>{
  window.els={};for(const [key,id]of Object.entries({matchReview:'match-review',matchStreams:'match-streams',matchCandidates:'match-candidates',matchConfirmed:'match-confirmed',matchConfirmedJump:'match-confirmed-jump',matchDenied:'match-denied',matchList:'match-list',dispatchLoading:'dispatch-loading',matchStatus:'match-status',decisionList:'decision-list',decisionHistory:'decision-history',alternativeDialog:'match-alternative-dialog',alternativeList:'match-alternative-list',alternativeTitle:'match-alternative-title',alternativeHelp:'match-alternative-help',exportOpen:'export-open',dispatchURL:'dispatch-url',dispatchAuth:'dispatch-auth',dispatchUser:'dispatch-user',dispatchPassword:'dispatch-password',dispatchAPIKey:'dispatch-api-key',dispatchSave:'dispatch-save',dispatchRefresh:'dispatch-refresh',dispatchDisconnect:'dispatch-disconnect'}))els[key]=document.getElementById(id);
  Object.assign(window,{draft:{sourceFingerprint:'A',resetGeneration:0,channels:[{id:'channel',included:true}]},dispatchConfig:{configured:true},publishing:false,saving:false,pendingChannelSaves:0,pendingDecisions:new Set(),dispatchBusy:false,dispatchConnectionError:false,decisionRevision:0,dispatchReviewEpoch:0,matchReviewRequest:0,dispatchBusyRequest:0,workflowRemote:{dispatchConfig:{configured:true}},workflowProgress:{},workflowRefreshing:false,matchReviewLimit:100,decisionSaveQueue:Promise.resolve(),matchReconcileTimer:null,pendingAlternativeReviews:[],builderResetPending:false,localExportChanges:new Set(),messages:[],requests:[]});
- for(const name of ['renderGuidedWorkflow','scheduleWorkflowRefresh','renderSummary'])window[name]=()=>{};
- window.draftReloads=[];window.reloadDraft=async(...args)=>{draftReloads.push(args);return true};window.showMessage=(text,error)=>messages.push({text,error});window.emptyMessage=text=>{const p=document.createElement('p');p.textContent=text;return p};
+ for(const name of ['renderGuidedWorkflow','scheduleWorkflowRefresh','renderSummary','renderDispatchConfig'])window[name]=()=>{};
+ window.draftReloads=[];window.reloadDraft=async(...args)=>{draftReloads.push(args);return window.realDraftEnabled ? productionDraftReload(...args) : true};window.refreshResetRecovery=async()=>{};window.renderAll=(_,reconcile)=>invalidateChangedMatchInputs(reconcile);window.showMessage=(text,error)=>messages.push({text,error});window.emptyMessage=text=>{const p=document.createElement('p');p.textContent=text;return p};
  window.api=(path,options)=>new Promise((resolve,reject)=>requests.push({path,options,resolve,reject}));window.optionalAPI=async(path,options)=>{try{return await api(path,options)}catch{return null}};
  window.candidate=(key,origin)=>({key,origin,channelId:'channel',reviewKind:origin?'inclusion':'qualified',alias:key,streamNames:[key],streamCount:1,minimumScore:100,maximumScore:100,channelNumber:'1',channelName:'Fixture',reasons:[],alternatives:[]});
  window.review=(candidates=[],count=candidates.length,state='running')=>({operationScope:'scope',decisionTokens:Object.fromEntries(candidates.map(c=>[c.key,'op-'+c.key])),reviewStatus:'current',streamCount:10,candidateCount:count,candidateStreamCount:count,confirmedCount:0,deniedCount:0,candidates,decisions:[],supplemental:{complete:true,candidateCount:0,candidates:[]},supplementalMerged:true,supplementalImpact:{state,rows:[],unresolved:false}});
  window.matchReview=review();
- (0,eval)(code+`\nwindow.fixture={clearDecision,renderMatchReview,renderSupplementalImpact,loadMatchReview,refillResolvedPage,scheduleValidationPoll,loadWorkflowStatus,workflowStates,invalidateDispatchReview,retirePublicationView,publicationViewSnapshot,validationReadSnapshot,acceptSupplementalImpact,beginReviewProgress,finishReviewProgress,ownsReviewProgress,clearReviewProgress};window.setImpact=result=>{const accepted=acceptSupplementalImpact(result);matchReview.supplementalImpact=accepted;workflowRemote.dispatch=matchReview;workflowRemote.dispatchReady=true;renderSupplementalImpact(accepted);};window.stopTimers=()=>{clearTimeout(validationPollTimer);clearTimeout(matchReconcileTimer)};`);
+ (0,eval)(code+`\nwindow.fixture={loadDraft,loadDispatchConfig,clearDecision,renderMatchReview,renderSupplementalImpact,loadMatchReview,refillResolvedPage,scheduleValidationPoll,loadWorkflowStatus,workflowStates,invalidateDispatchReview,retirePublicationView,publicationViewSnapshot,validationReadSnapshot,acceptSupplementalImpact,beginReviewProgress,finishReviewProgress,ownsReviewProgress,clearReviewProgress};window.setImpact=result=>{const accepted=acceptSupplementalImpact(result);matchReview.supplementalImpact=accepted;workflowRemote.dispatch=matchReview;workflowRemote.dispatchReady=true;renderSupplementalImpact(accepted);};window.stopTimers=()=>{clearTimeout(validationPollTimer);clearTimeout(matchReconcileTimer)};window.stopValidationPoll=()=>clearTimeout(validationPollTimer);window.beginDraftReconcile=()=>{matchInputSignature=null;invalidateChangedMatchInputs();window.realDraftEnabled=true;};`);
  window.reset=(candidates=[],count=candidates.length,state='running')=>{stopTimers();fixture.retirePublicationView();fixture.invalidateDispatchReview();pendingDecisions.clear();matchActionState.states?.clear();dispatchBusy=false;workflowRefreshing=false;matchReview=review(candidates,count,state);workflowRemote.dispatch=matchReview;workflowRemote.dispatchReady=true;setImpact(matchReview.supplementalImpact);fixture.renderMatchReview()};
  reset();
  },code);
@@ -31,7 +33,7 @@ const code=part('    async function loadMatchReview(', '    async function clear
  await page.locator('#export-open').focus();const focus=await page.evaluate(()=>document.activeElement.id);await page.evaluate(()=>{for(const completed of [3,1,2,3])setImpact({state:'running',completed,total:3,rows:[]})});assert.equal(await page.evaluate(()=>document.activeElement.id),focus);assert.equal(await bar.locator('progress').getAttribute('aria-describedby'),'supplemental-impact-status');assert.equal(await bar.locator('progress').getAttribute('aria-label'),'Review checks');assert.equal(await page.getByRole('progressbar',{name:'Review checks'}).count(),1);
  // Real primary and supplemental handlers, with pending acknowledgement separate.
  for(const origin of [undefined,'supplemental'])for(const decision of ['confirmed','denied']){
-  await page.evaluate(origin=>reset([candidate('last',origin)],1,'idle'),origin);await page.locator(`#match-list .${decision==='confirmed'?'confirm':'deny'}-button`).click();await take('decision');assert.equal(await bar.isVisible(),false);assert.equal(await page.locator('#export-open').isDisabled(),true);await respond('decision',{saved:true});await page.waitForFunction(()=>pendingDecisions.size===0);await checkBar('Checking for remaining proposals…');assert.equal(await page.locator('#export-open').isEnabled(),true);assert.equal(await page.locator('dialog[open]').count(),0);await page.evaluate(()=>stopTimers());
+  await page.evaluate(origin=>reset([candidate('last',origin)],1,'idle'),origin);await page.locator(`#match-list .${decision==='confirmed'?'confirm':'deny'}-button`).click();await take('decision');assert.equal(await page.evaluate(()=>matchReview.supplementalImpact.state),'idle','pending save cannot advance validation');assert.equal(await bar.isVisible(),false);assert.equal(await page.locator('#export-open').isDisabled(),true);await respond('decision',{saved:true});await page.waitForFunction(()=>pendingDecisions.size===0);await checkBar('Checking for remaining proposals…');assert.equal(await page.locator('#export-open').isEnabled(),true);assert.equal(await page.locator('dialog[open]').count(),0);await page.evaluate(()=>stopTimers());
  }
  // A visible card and off-page cards prevent a scan after an ACK and
  // prevent the explicit final check control from enabling prematurely.
@@ -132,7 +134,7 @@ const code=part('    async function loadMatchReview(', '    async function clear
  // Repeated identical accepted renders keep the native node and status text stable.
  await page.evaluate(()=>{reset();window.progressNode=document.querySelector('#supplemental-impact-progress progress');window.statusChanges=0;window.statusObserver=new MutationObserver(records=>statusChanges+=records.length);statusObserver.observe(document.getElementById('supplemental-impact-status'),{childList:true,characterData:true,subtree:true});for(let i=0;i<5;i++)fixture.renderSupplementalImpact(matchReview.supplementalImpact)});await page.waitForTimeout(0);assert.equal(await page.evaluate(()=>statusChanges),0);assert.equal(await page.evaluate(()=>progressNode===document.querySelector('#supplemental-impact-progress progress')),true);await page.evaluate(()=>statusObserver.disconnect());
  // Actual workflow ingress accepts newer status without an old page render overriding it.
- await page.evaluate(()=>{reset();window.workflow=fixture.loadWorkflowStatus()});await page.waitForFunction(()=>requests.some(r=>r.path==='/api/lineuparr/workflow'));await page.evaluate(()=>{for(const r of requests.splice(0))r.resolve(r.path.includes('/dispatcharr/config')?{configured:true}:{})});await take('review');await respond('review',await model([],0,'preparing'));await page.evaluate(()=>workflow);await page.evaluate(()=>fixture.renderMatchReview());await checkBar('Preparing review checks…');await page.evaluate(()=>stopTimers());
+ await page.evaluate(()=>{reset();window.workflow=fixture.loadWorkflowStatus()});await page.waitForFunction(()=>requests.some(r=>r.path==='/api/lineuparr/workflow'));await page.evaluate(()=>{for(const r of requests.splice(0))r.resolve(r.path.includes('/dispatcharr/config')?{configured:true}:{})});await take('impact');await respond('impact',{state:'preparing',rows:[]});await page.evaluate(()=>workflow);await page.evaluate(()=>fixture.renderMatchReview());await checkBar('Preparing review checks…');await page.evaluate(()=>stopTimers());
  // Undo awaits only the write. Two ACKed undos share one cached reload,
  // and the final-check POST belongs solely to the visible explicit button.
  const final=page.locator('#match-final-check');
@@ -172,6 +174,17 @@ const code=part('    async function loadMatchReview(', '    async function clear
  assert.equal(await final.isVisible(),false);
  await page.evaluate(()=>{reset([],1,'check-needed')});
  assert.equal(await final.isVisible(),false,'off-page cards are not a zero queue');
+ // A rejected workflow proof permits Final check through the real control.
+ await page.evaluate(()=>reset([],0,'stale'));
+ assert.equal(await final.isVisible(),true);
+ assert.equal(await step(),false);
+ await final.click();
+ await take('impact');
+ assert.equal(await page.evaluate(()=>requests.filter(r=>r.path.endsWith('/supplemental-impact')&&r.options?.method==='POST').length),1);
+ assert.equal(await page.evaluate(()=>requests.some(r=>r.path.includes('/dispatcharr/review'))),false);
+ await respond('impact',{state:'queued',rows:[]});
+ await final.waitFor({state:'hidden'});
+ await page.evaluate(()=>stopTimers());
  await page.evaluate(()=>{reset([],0,'refresh-required')});
  assert.equal(await final.isVisible(),false);
  await page.evaluate(()=>stopTimers());
@@ -197,55 +210,97 @@ const code=part('    async function loadMatchReview(', '    async function clear
  await respond('review',await model([],0,'check-needed'));
  await final.waitFor({state:'visible'});
  await page.evaluate(()=>stopTimers());
+ // A post-write draft can differ even when a cached scan still owns the
+ // offers. Do not clear the page or cancel its own reselection on that signal.
+ for (const write of ['undo','deny']) {
+   await page.evaluate(write=>{
+     const cards=[candidate('already-visible')];
+     if(write==='deny') cards.push(candidate('first-denied'),candidate('second-denied'));
+     reset(cards,cards.length,'check-needed');
+     draft={...draft,channels:[{id:'channel',included:true,name:'Before',number:'1'}]};
+     beginDraftReconcile();
+     if(write==='undo') void fixture.clearDecision('just-reviewed');
+   },write);
+   if(write==='undo') await acknowledgeUndo();
+   else {
+     for(const key of ['first-denied','second-denied']) {
+       await page.locator(`#match-list [data-key="${key}"] .deny-button`).click();
+       await take('decision');
+       await respond('decision',{saved:true});
+     }
+     await page.waitForFunction(()=>pendingDecisions.size===0);
+     await page.evaluate(()=>stopValidationPoll());
+   }
+   await page.waitForFunction(()=>requests.some(r=>r.path.endsWith('/lineuparr/draft')));
+   await page.evaluate(()=>{
+     const index=requests.findIndex(r=>r.path.endsWith('/lineuparr/draft'));
+     requests.splice(index,1)[0].resolve({...draft,channels:[{id:'channel',included:true,name:'After',number:'1'}]});
+   });
+   await page.waitForFunction(()=>draft.channels[0].name==='After');
+   assert.equal(await page.locator('#match-list>.match-card').count(),1,'cached review in flight must retain the previous cards');
+   await take('review');
+   assert.equal(await page.evaluate(()=>requests.some(r=>r.path.includes('refresh=true')||r.options?.method==='POST')),false);
+   const restored=await page.evaluate(()=>review([candidate('already-visible'),candidate('restored')],2,'check-needed'));
+   await respond('review',restored);
+   await page.waitForFunction(()=>document.querySelectorAll('#match-list>.match-card').length===2);
+   await page.evaluate(()=>{window.realDraftEnabled=false;stopTimers()});
+ }
+ // A normal draft update still invalidates stale offers without relying on
+ // a decision reconciliation, including when an independent input changes.
+ await page.evaluate(()=>{
+   reset([candidate('old-offer')],1,'idle');
+   beginDraftReconcile();
+   draft={...draft,channels:[{id:'channel',included:true,name:'Independent edit',number:'1'}]};
+   invalidateChangedMatchInputs();
+   window.realDraftEnabled=false;stopTimers();
+ });
+ assert.equal(await page.locator('#match-list>.match-card').count(),0);
+ assert.match(await page.locator('#match-list').textContent(),/review is not current/i);
+ // A server-side waiting queue cannot be mistaken for a completed empty page.
+ await page.evaluate(()=>{reset([],0,'idle');fixture.scheduleValidationPoll()});
+ await take('impact'); await respond('impact',{state:'waiting-cards',rows:[]});
+ await take('review');
+ assert.equal(await final.isVisible(),false);
+ assert.equal(await bar.isVisible(),false);
+ assert.match(await page.locator('#match-list').textContent(),/Proposals are waiting/i);
+ assert.equal(await page.locator('#match-reload').isVisible(),true);
+ assert.equal(await page.evaluate(()=>requests.some(r=>r.path.includes('refresh=true')||r.options?.method==='POST')),false);
+ const waiting=await page.evaluate(()=>review([candidate('server-was-waiting')],1,'waiting-cards'));
+ await respond('review',waiting);
+ await page.waitForFunction(()=>!!document.querySelector('#match-list [data-key="server-was-waiting"]'));
+ assert.equal(await final.isVisible(),false);
+ await page.evaluate(()=>stopTimers());
  // Explicit ownership of finally from a superseded interactive load.
  await page.evaluate(()=>{reset([],1);window.oldLoad=fixture.loadMatchReview(false,true)});await take('review');await page.evaluate(()=>{window.oldLoadRequest=requests.splice(requests.findIndex(r=>r.path.includes('/dispatcharr/review')),1)[0];fixture.invalidateDispatchReview();dispatchBusy=false;matchReview=review();setImpact({state:'running',rows:[]});window.newToken=fixture.beginReviewProgress('results')});await page.evaluate(()=>oldLoadRequest.resolve(review([],0,'complete')));await page.evaluate(()=>oldLoad);await checkBar('Loading review results…');assert.equal(await page.evaluate(()=>fixture.ownsReviewProgress(newToken)),true);
  await page.evaluate(()=>{fixture.retirePublicationView();matchReview=null;fixture.renderMatchReview();stopTimers()});assert.equal(await bar.isVisible(),false);
 
- // R2-F1: the actual workflow handler takes over an older held status read.
- const startWorkflow=async()=>{await page.evaluate(()=>{window.workflowCall=fixture.loadWorkflowStatus()});await page.waitForFunction(()=>requests.some(r=>r.path==='/api/lineuparr/workflow'));await page.evaluate(()=>{const initial=requests.filter(r=>!r.path.includes('/dispatcharr/review')&&!r.path.endsWith('/supplemental-impact')&&!r.options?.method);for(const r of initial){requests.splice(requests.indexOf(r),1);r.resolve(r.path.includes('/dispatcharr/config')?{configured:true}:{})}});await take('review')};
- for(const older of ['success','failure']){
-  await page.evaluate(()=>{reset();fixture.scheduleValidationPoll()});await take('impact');await page.evaluate(()=>{window.heldStatus=requests.splice(requests.findIndex(r=>r.path.endsWith('/supplemental-impact')),1)[0]});await startWorkflow();const discovered=await page.evaluate(()=>review([candidate('workflow-late')],1,'complete'));await respond('review',discovered);await take('review');await checkBar('Loading review proposals…');assert.equal(await page.evaluate(()=>matchReview.candidateCount),1);assert.equal(await step(),false);assert.equal(await page.locator('#export-open').isEnabled(),true);
-  await page.evaluate(older=>older==='success'?heldStatus.resolve({state:'complete',rows:[]}):heldStatus.reject(Error('Synthetic older status failure')),older);await page.waitForTimeout(20);await checkBar('Loading review proposals…');assert.equal(await page.evaluate(()=>requests.filter(r=>r.path.includes('/dispatcharr/review')).length),1,'one owned refill survives the older status');await page.evaluate(()=>fixture.loadWorkflowStatus());assert.equal(await page.evaluate(()=>requests.filter(r=>r.path.includes('/dispatcharr/review')).length),1,'repeated workflow call coalesces while loading');await respond('review',discovered);await page.evaluate(()=>workflowCall);assert.equal(await page.locator('#match-list>.match-card').count(),1);assert.equal(await bar.isVisible(),false);assert.equal(await page.locator('#match-list .confirm-button').isEnabled(),true);assert.equal(await page.locator('#export-open').isEnabled(),true);
-  await page.evaluate(()=>window.retainedCard=document.querySelector('#match-list>.match-card'));await startWorkflow();await respond('review',discovered);await page.evaluate(()=>workflowCall);assert.equal(await page.evaluate(()=>retainedCard===document.querySelector('#match-list>.match-card')),true,'terminal repeats keep nonempty page order/nodes');assert.equal(await page.evaluate(()=>requests.length),0,'terminal repeats do not start a refill loop');
+ // The workflow heartbeat reads status only. Known cards remain actionable;
+ // idle/terminal repeats cannot project a full union on every eight-second tick.
+ const startWorkflow=async()=>{await page.evaluate(()=>{window.workflowCall=fixture.loadWorkflowStatus()});await page.waitForFunction(()=>requests.some(r=>r.path==='/api/lineuparr/workflow'));await page.evaluate(()=>{const initial=requests.filter(r=>!r.path.includes('/dispatcharr/review')&&!r.path.endsWith('/supplemental-impact')&&!r.options?.method);for(const r of initial){requests.splice(requests.indexOf(r),1);r.resolve(r.path.includes('/dispatcharr/config')?{configured:true}:{})}});await take('impact')};
+ for(const state of ['idle','complete','waiting-cards']) {
+  await page.evaluate(state=>reset([candidate('heartbeat-card')],9,state),state);
+  await page.evaluate(()=>window.heartbeatCard=document.querySelector('#match-list>.match-card'));
+  for(let n=0;n<2;n++) {
+   await startWorkflow();await respond('impact',{state,rows:[]});await page.evaluate(()=>workflowCall);
+   assert.equal(await page.evaluate(()=>requests.some(r=>r.path.includes('/dispatcharr/review'))),false,'unchanged heartbeat must not rebuild review');
+   assert.equal(await page.evaluate(()=>heartbeatCard===document.querySelector('#match-list>.match-card')),true);
+   assert.equal(await bar.isVisible(),false);assert.equal(await step(),false);
+  }
+  await page.evaluate(()=>stopTimers());
  }
- // A low-limit workflow status read still carries full admission. Retire
- // a revoked visible offer even though a nonempty page has no progress token.
- await page.evaluate(()=>reset([candidate('workflow-revoked','supplemental'),candidate('workflow-keep')],2,'running'));
- await startWorkflow();
- await respond('review',await model(await page.evaluate(()=>[candidate('workflow-keep')]),1,'complete'));
- await page.evaluate(()=>workflowCall);
- assert.deepEqual(await page.locator('#match-list>.match-card').evaluateAll(cards=>cards.map(card=>card.dataset.key)),['workflow-keep']);
- assert.equal(await page.evaluate(()=>Object.hasOwn(matchReview.decisionTokens,'workflow-revoked')),false);
- assert.equal(await page.evaluate(()=>requests.length),0,'a surviving offer does not require another read');
- // Current offers also rotate before background validation has finished.
- await page.evaluate(()=>reset([candidate('preparing-revoked'),candidate('preparing-keep')],2,'running'));
- await startWorkflow();
- await respond('review',await model(await page.evaluate(()=>[candidate('preparing-keep')]),1,'preparing'));
- await page.evaluate(()=>workflowCall);
- assert.deepEqual(await page.locator('#match-list>.match-card').evaluateAll(cards=>cards.map(card=>card.dataset.key)),['preparing-keep']);
- assert.equal(await page.evaluate(()=>Object.hasOwn(matchReview.decisionTokens,'preparing-revoked')),false);
- await page.evaluate(()=>stopTimers());
- // Rotating the entire visible page during preparation must load its
- // replacement, not leave actionable proposals hidden until terminal status.
- await page.evaluate(()=>reset([candidate('old-first','supplemental'),candidate('old-second','supplemental')],2,'running'));
- await startWorkflow();
- const rotatingPrefix=await page.evaluate(()=>({...review([candidate('new-first','supplemental')],2,'preparing'),operationScope:'scope-rotated'}));
- await respond('review',rotatingPrefix);
- await take('review');
- assert.equal(await page.evaluate(()=>requests.filter(r=>r.path.includes('/dispatcharr/review')).length),1);
- assert.match(await page.evaluate(()=>requests.find(r=>r.path.includes('/dispatcharr/review')).path),/\?limit=100$/);
- await respond('review',await page.evaluate(()=>({...review([candidate('new-first','supplemental'),candidate('new-second','supplemental')],2,'preparing'),operationScope:'scope-rotated'})));
- await page.evaluate(()=>workflowCall);
- assert.deepEqual(await page.locator('#match-list>.match-card').evaluateAll(cards=>cards.map(card=>card.dataset.key)),['new-first','new-second']);
- assert.equal(await page.evaluate(()=>requests.some(r=>r.options?.method==='POST')),false);
- assert.equal(await step(),false);
- await page.evaluate(()=>stopTimers());
- // Authoritative terminal zero reconciles without another fetch; old status cannot revive it.
- for(const older of ['success','failure']){await page.evaluate(()=>{reset();fixture.scheduleValidationPoll()});await take('impact');await page.evaluate(()=>{window.heldStatus=requests.splice(requests.findIndex(r=>r.path.endsWith('/supplemental-impact')),1)[0]});await startWorkflow();await respond('review',await model([],0,'complete'));await page.evaluate(()=>workflowCall);assert.equal(await step(),true);assert.equal(await bar.isVisible(),false);await page.evaluate(older=>older==='success'?heldStatus.resolve({state:'running',rows:[]}):heldStatus.reject(Error('Old status unavailable')),older);await page.waitForTimeout(20);assert.equal(await step(),true);assert.equal(await bar.isVisible(),false);assert.equal(await page.evaluate(()=>requests.length),0)}
- // Failed/skipped workflow refills expose recovery; terminal repeats preserve it until explicit retry.
- for(const outcome of ['failed','skipped']){await page.evaluate(()=>reset());if(outcome==='skipped')await page.evaluate(()=>pendingAlternativeReviews.push({key:'held'}));await startWorkflow();const discovered=await page.evaluate(()=>review([candidate('retry-workflow')],1,'complete'));await respond('review',discovered);if(outcome==='failed'){await take('review');await respond('review','Workflow refill unavailable',true)}await page.evaluate(()=>workflowCall);assert.equal(await bar.isVisible(),false);assert.match(await status.textContent(),/Reload review|Load more/);assert.equal(await page.locator('#match-reload').isVisible(),true);assert.equal(await step(),false);await startWorkflow();await respond('review',discovered);await page.evaluate(()=>workflowCall);assert.equal(await page.evaluate(()=>requests.length),0,'terminal repeat leaves explicit retry rather than reissuing failed work');assert.equal(await page.locator('#match-reload').isVisible(),true);await page.evaluate(()=>pendingAlternativeReviews.length=0);await page.locator('#match-reload').click();await take('review');await checkBar('Loading review proposals…');await respond('review',discovered);await page.waitForFunction(()=>document.querySelectorAll('#match-list>.match-card').length===1&&!dispatchBusy);assert.equal(await bar.isVisible(),false)}
- // A later authoritative terminal zero resolves a prior failed refill without another fetch.
- await page.evaluate(()=>reset());await startWorkflow();await respond('review',await page.evaluate(()=>review([candidate('resolved-later')],1,'complete')));await take('review');await respond('review','Refill unavailable',true);await page.evaluate(()=>workflowCall);assert.equal(await step(),false);await startWorkflow();await respond('review',await model([],0,'complete'));await page.evaluate(()=>workflowCall);assert.equal(await step(),true);assert.equal(await bar.isVisible(),false);assert.equal(await page.locator('#match-reload').isVisible(),false);assert.equal(await page.evaluate(()=>requests.length),0);
+ // A contradictory empty page still refills once through cached browsing.
+ await page.evaluate(()=>reset([],9,'waiting-cards'));
+ await startWorkflow();await respond('impact',{state:'waiting-cards',rows:[]});await take('review');
+ assert.doesNotMatch(await page.evaluate(()=>requests.find(r=>r.path.includes('/dispatcharr/review')).path),/refresh=|recoverValidation/);
+ await respond('review',await model(await page.evaluate(()=>[candidate('heartbeat-restored')]),9,'waiting-cards'));
+ await page.evaluate(()=>workflowCall);assert.equal(await page.locator('#match-list>.match-card').count(),1);assert.equal(await step(),false);await page.evaluate(()=>stopTimers());
+ // A newly terminal status asks for one authoritative reconciliation via the
+ // existing validation poll; an old status cannot replace a newer publication.
+ await page.evaluate(()=>reset([],0,'running'));
+ await startWorkflow();await respond('impact',{state:'complete',id:'terminal',rows:[]});await page.evaluate(()=>workflowCall);assert.equal(await step(),false,'new terminal status needs authoritative queue reconciliation');
+ await take('impact');await respond('impact',{state:'complete',id:'terminal',rows:[]});await take('review');
+ await respond('review',{...(await model([],0,'complete')),supplementalImpact:{state:'complete',id:'terminal',rows:[]}});
+ await page.waitForFunction(()=>fixture.workflowStates().find(s=>s.step===6).complete);await page.evaluate(()=>stopTimers());
  // Advisory findings take one collapsed line below actionable cards.
  await page.evaluate(()=>{reset([candidate('actionable')],1,'complete');setImpact({state:'complete',rows:[
   {channelNumber:'619',channelName:'AccuWeather NY',missed:['619 AccuWeather NY']},
@@ -275,13 +330,28 @@ const code=part('    async function loadMatchReview(', '    async function clear
  assert.equal(await coverage.locator('summary').textContent(),'Coverage warnings (2)');
  await coverage.locator('summary').click();
  assert.match(await coverage.innerText(),/528 IN2TV: No matched stream/);
- // Replacement sources/reset and old load finally cannot mutate a newer presentation.
- for(const change of ['source','reset']){await page.evaluate(()=>reset());await startWorkflow();const discovered=await page.evaluate(()=>review([candidate('obsolete-workflow')],1,'complete'));await respond('review',discovered);await take('review');await page.evaluate(change=>{window.heldRefill=requests.splice(requests.findIndex(r=>r.path.includes('/dispatcharr/review')),1)[0];if(change==='source'){draft={...draft,sourceFingerprint:'B'};fixture.retirePublicationView();fixture.invalidateDispatchReview();draft={...draft,sourceFingerprint:'A'};fixture.retirePublicationView()}else {draft.resetGeneration++;fixture.retirePublicationView()}fixture.invalidateDispatchReview();dispatchBusy=false;matchReview=review();setImpact({state:'running',rows:[]});window.newWorkflowToken=fixture.beginReviewProgress('results')},change);await page.evaluate(()=>heldRefill.resolve(review([candidate('obsolete-workflow')],1,'complete')));await page.evaluate(()=>workflowCall);await checkBar('Loading review results…');assert.equal(await page.locator('#match-list>.match-card').count(),0);assert.equal(await page.evaluate(()=>fixture.ownsReviewProgress(newWorkflowToken)),true);await page.evaluate(()=>fixture.invalidateDispatchReview())}
- // A real local choice while the workflow review is held keeps optimistic/save ownership.
- await page.evaluate(()=>reset([candidate('workflow-choice')],1,'running'));await startWorkflow();await page.locator('#match-list .confirm-button').click();await take('decision');await respond('review',await page.evaluate(()=>review([candidate('obsolete-discovery')],1,'complete')));await page.evaluate(()=>workflowCall);assert.equal(await page.evaluate(()=>pendingDecisions.size),1);assert.equal(await page.locator('#match-list>.match-card').count(),0);assert.equal(await bar.isVisible(),false);await respond('decision',{saved:true});await page.waitForFunction(()=>pendingDecisions.size===0);await checkBar('Checking for remaining proposals…');await page.evaluate(()=>stopTimers());
- // Local edits during a workflow-owned refill cannot certify an older zero queue.
- await page.evaluate(()=>reset());await startWorkflow();await respond('review',await page.evaluate(()=>review([candidate('edited-discovery')],1,'complete')));await take('review');await page.evaluate(()=>noteLocalExportEdit());await respond('review',await model([],0,'complete'));await page.evaluate(()=>workflowCall);assert.equal(await step(),false);assert.equal(await bar.isVisible(),false);assert.match(await status.textContent(),/Reload review|Load more/);await page.evaluate(()=>{fixture.invalidateDispatchReview();stopTimers()});
- console.log('WORKFLOW_TERMINAL_HANDOFF_COMPLETE: actual workflow/poll/refill delayed success/failure, zero/proposals, repeats/coalescing/retry, preserved cards, source/reset, real local choice and edit fences passed');
+ console.log('WORKFLOW_TERMINAL_HANDOFF_COMPLETE: status-only idle heartbeat, terminal transition reconciliation, same-node cards, contradictory empty-page cached refill; source/reset and stale read fences covered above');
+ // Both actual startup entry paths are observational regardless of arrival
+ // order. A failed existing check remains failed until explicit Final check.
+ for(const order of ['config-first','draft-first']) {
+  await page.evaluate(()=>{reset();window.savedStartupDraft=draft;draft=null;dispatchConfig=null;matchReview=null;window.reloadDraft=()=>new Promise(resolve=>{window.releaseStartupDraft=()=>{draft=savedStartupDraft;resolve(true)}});window.startupDraft=fixture.loadDraft();window.startupConfig=fixture.loadDispatchConfig()});
+  await page.waitForFunction(()=>requests.some(r=>r.path==='/api/lineuparr/dispatcharr/config'));
+  const config=()=>page.evaluate(()=>{const i=requests.findIndex(r=>r.path==='/api/lineuparr/dispatcharr/config');requests.splice(i,1)[0].resolve({configured:true})});
+  if(order==='config-first') {await config();await page.evaluate(()=>startupConfig);await page.evaluate(()=>releaseStartupDraft())}
+  else {await page.evaluate(()=>releaseStartupDraft());await page.evaluate(()=>startupDraft);await config()}
+  await take('review');
+  assert.doesNotMatch(await page.evaluate(()=>requests.find(r=>r.path.includes('/dispatcharr/review')).path),/refresh=|recoverValidation/);
+  await respond('review',await model(await page.evaluate(()=>[candidate('startup-card')]),2,'failed'));
+  await page.waitForFunction(()=>!dispatchBusy&&matchReview?.supplementalImpact.state==='failed');
+  assert.equal(await page.locator('#match-list>.match-card').count(),1);assert.equal(await bar.isVisible(),false);
+  await page.evaluate(()=>stopTimers());
+ }
+ // The actual Reload review button also issues only a cached read.
+ await page.locator('#match-reload').click();await take('review');
+ assert.doesNotMatch(await page.evaluate(()=>requests.find(r=>r.path.includes('/dispatcharr/review')).path),/refresh=|recoverValidation/);
+ await respond('review',await model(await page.evaluate(()=>[candidate('reloaded-card')]),2,'failed'));
+ await page.waitForFunction(()=>!dispatchBusy);assert.equal(await bar.isVisible(),false);await page.evaluate(()=>stopTimers());
+ console.log('STARTUP_OBSERVATION_COMPLETE: config-first, draft-first and real Reload review preserve failed status and make cached reads only');
  for(const probe of ['beforeExit','watchdog']){const run=spawnSync(process.execPath,[__filename],{encoding:'utf8',env:{...process.env,REVIEW_PROGRESS_PROBE:probe},timeout:3000});assert.notEqual(run.status,0,probe+' incomplete probe must fail');assert.match(run.stderr,/REVIEW_PROGRESS_INCOMPLETE/)}
  complete=true;clearTimeout(watchdog);console.log('REVIEW_PROGRESS_COMPLETE: real renderer/primary+supplemental handlers/controls, held final GET+refill, zero/conflict completion, newer active ingress, errors, missing metadata, source/reset/epoch/decision ownership, local edit-revision fencing, stale finally, accessibility, focus, and negative completion probes passed');
  }finally{await browser.close()}})().catch(e=>{failed=true;clearTimeout(watchdog);console.error(e);process.exitCode=1});

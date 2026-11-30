@@ -97,8 +97,11 @@ func (s *dispatcharrServer) impactResponse() supplementalImpactResponse {
 			response.FindingsStale = true
 		case "refresh-required":
 			response.Message = "Refresh streams to rebuild the current review before final validation."
+		case "stale":
+			response.Message = "Review inputs changed during the check. Review remaining cards, or run Final check when none remain."
+			response.FindingsStale = true
 		case "failed":
-			response.Message = "Could not check the current review queue. Reload review to retry."
+			response.Message = "Could not check the current review queue. Review remaining cards, or run Final check to retry."
 		case "check-needed":
 			response.Message = "Undo saved. Review any remaining cards, or run Final check when no cards remain."
 			response.FindingsStale = true
@@ -167,16 +170,21 @@ func (s *dispatcharrServer) handleSupplementalImpact(w http.ResponseWriter, r *h
 }
 
 // Both automatic validation and explicit API recovery share this exact consumer
-// preparation. Ordinary reads never call it.
-func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *http.Request, automatic bool) {
+// preparation. Ordinary reads never call it. The return value differentiates
+// an incompatible captured snapshot from a conflict in the prepared proof.
+func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *http.Request, automatic bool) (requiresRefresh bool) {
 	s.impactLaunchMu.Lock()
 	defer s.impactLaunchMu.Unlock()
+	if automatic && !s.impactGateCurrent(r.Context()) {
+		http.Error(w, "Empty review proof was superseded", 409)
+		return false
+	}
 	s.impactMu.Lock()
 	refreshing := s.impactRefreshes > 0 || (automatic && s.impactLifecycle == "check-needed")
 	s.impactMu.Unlock()
 	if refreshing {
 		http.Error(w, "Primary refresh has priority", 409)
-		return
+		return false
 	}
 	inputs := s.lineup.reviewInputsRevision()
 	state := s.lineup.builder.ReviewStateToken()
@@ -193,25 +201,25 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 		// never enters the ordinary builder's optional-source acquisition path.
 		if !configured || !connected || !s.automaticImpactSnapshotCurrent(snapshot, inputs, config, conn) || snapshot.reviewSources == nil || snapshot.reviewInputs == nil {
 			http.Error(w, "Refresh streams before validating saved names against current captured inputs", 409)
-			return
+			return true
 		}
 		draft, ok = s.buildCapturedImpactDraft(w, r, snapshot, config, inputs, state)
 	} else {
 		draft, config, _, ok = s.lineup.buildDraft(w, r)
 	}
 	if !ok {
-		return
+		return false
 	}
 	// Validate the exact outgoing names and aliases, not only the internal
 	// names used by the 70% review snapshot.
 	if err := s.lineup.builder.ProjectCustomNames(draft, config.Fingerprint()); err != nil || exportNameToken != s.lineup.builder.ExportNameToken() {
 		http.Error(w, "Export names changed while preparing validation; reload review", http.StatusConflict)
-		return
+		return false
 	}
 	channels, _ := dispatcharrSnapshotChannels(draft)
 	if !connected || !s.automaticImpactSnapshotCurrent(snapshot, inputs, config, conn) || !dispatcharrInputsSubset(channels, snapshot.channels) {
 		http.Error(w, "Refresh streams before validating saved names against a current successful inventory", 409)
-		return
+		return true
 	}
 
 	// Actual JSON serialization is the consumer boundary. Remove only additions
@@ -256,16 +264,16 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	job := &supplementalImpactJob{inputs: inputs, snapshot: snapshotIdentity(snapshot), inventory: s.inventoryObservationToken(), state: state, connection: conn.Fingerprint(), exportNameToken: exportNameToken, reset: s.lineup.builder.ResetGeneration(), done: make(chan struct{})}
 	key := supplementalHash([]any{request, job.snapshot, job.inventory, state, job.exportNameToken, configurationToken(config), conn.Fingerprint(), inputs.policy, inputs.index, inputs.tmdb, inputs.choices, fmt.Sprintf("%p", inputs.guide), matcher.Revision, dispatcharr.ImpactProfile, dispatcharr.SupplementalRevision})
 	job.response = supplementalImpactResponse{ID: rand.Text(), Fingerprint: key, JSONHash: supplementalHash(json.RawMessage(proposed)), InventoryHash: snapshot.inventoryDigest, ConsumerRevision: matcher.Revision, Profile: dispatcharr.ImpactProfile, State: "running", Rows: []supplementalImpactRow{}, Message: "Checking prospective JSON against the same immutable successful inventory. Ordinary choices remain available."}
-	if !s.impactCurrent(job) {
+	if !s.impactCurrent(job) || (automatic && !s.impactGateCurrent(r.Context())) {
 		http.Error(w, "Review changed while preparing impact; retry after your batch", 409)
-		return
+		return false
 	}
 	s.impactMu.Lock()
 	if old := s.impact; old != nil && old.response.Fingerprint == key && (old.response.State == "running" || old.response.State == "complete") {
 		response := old.response
 		s.impactMu.Unlock()
 		writeLineuparrJSON(w, 200, response)
-		return
+		return false
 	}
 	previous := s.impact
 	if previous != nil && previous.response.State == "running" {
@@ -275,27 +283,59 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	if parent == nil {
 		parent = context.Background()
 	}
+	if automatic {
+		parent = r.Context()
+	}
 	s.impactMu.Unlock()
 	// A replacement may not overlap its predecessor's consumer process.
 	if previous != nil && previous.done != nil {
 		<-previous.done
 	}
-	if !s.impactCurrent(job) || parent.Err() != nil {
+	if !s.impactCurrent(job) || parent.Err() != nil || (automatic && !s.impactGateCurrent(r.Context())) {
 		http.Error(w, "Review changed while replacing validation", 409)
-		return
+		return false
 	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
-	s.impactMu.Lock()
-	if automatic && (s.impactRefreshes > 0 || s.impactLifecycle == "check-needed") {
-		s.impactMu.Unlock()
-		cancel()
-		http.Error(w, "Primary refresh has priority", 409)
-		return
-	}
-	job.cancel = cancel
+	// Install under the same complete input/state/snapshot fences used at result
+	// publication. A save in the gate-to-worker gap cannot lend its new inputs
+	// the prior generation's empty proof.
 	initialResponse := job.response
-	s.impact = job
-	s.impactMu.Unlock()
+	if s.cache.beforeImpactInstall != nil {
+		s.cache.beforeImpactInstall()
+	}
+	install := func() error {
+		job.cancel = cancel
+		s.impact = job
+		return nil
+	}
+	var installed bool
+	if automatic {
+		gate, ok := ctx.Value(impactQueueGateKey{}).(impactQueueGate)
+		if ok && gate.matchesWork(reviewAdmission{inputs: job.inputs, snapshot: job.snapshot, inventory: job.inventory}, job.state, job.connection) &&
+			gate.generation.exportNames == job.exportNameToken && gate.generation.reset == job.reset {
+			installed = s.whileImpactGate(ctx, install)
+		}
+		if !installed {
+			http.Error(w, builder.ErrStaleReview.Error(), http.StatusConflict)
+		}
+	} else {
+		installed = s.saveWhileCurrent(conn, config, func() error {
+			return s.commitAdmittedDecision(reviewAdmission{inputs: inputs}, func() error {
+				return s.lineup.builder.WhileReviewState(state, func() error {
+					return s.whileAdmissionSnapshot(reviewAdmission{snapshot: job.snapshot, inventory: job.inventory}, func() error {
+						s.impactMu.Lock()
+						defer s.impactMu.Unlock()
+						return install()
+					})
+				})
+			})
+		}, w)
+	}
+	if !installed {
+		cancel()
+		return false
+	}
+
 	decisions := s.lineup.builder.SupplementalDecisions(config.Fingerprint())
 	primary := s.lineup.builder.MatchDecisions(config.Fingerprint())
 	run := s.impactRunner
@@ -316,7 +356,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 				case <-watcherCtx.Done():
 					return
 				case <-ticker.C:
-					if !s.impactCurrent(job) {
+					if !s.impactCurrent(job) || (automatic && !s.impactGateCurrent(watcherCtx)) {
 						cancel()
 						return
 					}
@@ -331,17 +371,25 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 				job.response.Total = total
 			}
 		})
-		result, err := run(ctx, request)
-		current := s.impactCurrent(job)
+		if automatic && !s.impactGateCurrent(ctx) {
+			cancel()
+		}
+		var result dispatcharr.ImpactResult
+		err := ctx.Err()
+		if err == nil {
+			result, err = run(ctx, request)
+		}
+		current := s.impactCurrent(job) && (!automatic || s.impactGateCurrent(parent))
 		rows := []supplementalImpactRow{}
 		if err == nil {
 			rows = compareSupplementalImpactExports(draft, snapshot.identityStreams, decisions, primary, result, conn.Fingerprint(), beforeExport, proposedExport)
 		}
 		publish := func() error {
-			s.impactMu.Lock()
-			defer s.impactMu.Unlock()
 			if s.impact != job || job.response.State != "running" {
-				return nil
+				return builder.ErrStaleReview
+			}
+			if s.cache.beforeImpactPublish != nil {
+				s.cache.beforeImpactPublish(cancel)
 			}
 			if ctx.Err() != nil {
 				return builder.ErrStaleReview
@@ -362,14 +410,20 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 			return nil
 		}
 		published := false
-		if err == nil && current {
+		if err == nil && current && automatic {
+			published = s.whileImpactGate(ctx, publish)
+		} else if err == nil && current {
 			// Same configuration → evidence/guide → builder → review/inventory →
 			// impact ordering as durable saves. No stale callback can publish a
 			// successful result between its currentness check and a newer save.
 			published = s.saveWhileCurrent(conn, config, func() error {
 				return s.commitAdmittedDecision(reviewAdmission{inputs: job.inputs}, func() error {
 					return s.lineup.builder.WhileReviewState(job.state, func() error {
-						return s.whileAdmissionSnapshot(reviewAdmission{snapshot: job.snapshot, inventory: job.inventory}, publish)
+						return s.whileAdmissionSnapshot(reviewAdmission{snapshot: job.snapshot, inventory: job.inventory}, func() error {
+							s.impactMu.Lock()
+							defer s.impactMu.Unlock()
+							return publish()
+						})
 					})
 				})
 			}, httptest.NewRecorder())
@@ -383,18 +437,32 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 			return
 		}
 		job.response.State = "stale"
-		job.response.Message = "Inputs changed during validation; result discarded. Reload review to recover, or Refresh streams when the inventory changed."
-		if current && err != nil {
+		job.response.Message = "Inputs changed during validation. Review remaining cards, or run Final check when none remain."
+		if current && ctx.Err() != nil {
+			job.response.State = "cancelled"
+			job.response.Message = "Validation was cancelled before it could publish. Run Final check to retry."
+		} else if current && err != nil {
 			job.response.State = "failed"
-			if ctx.Err() != nil {
-				job.response.State = "cancelled"
-			}
-			job.response.Message = "Validation did not complete: " + err.Error() + ". Reload review to retry. Saved choices and generation remain available."
+			job.response.Message = "Validation did not complete: " + err.Error() + ". Run Final check to retry. Saved choices and generation remain available."
 		}
 
 	}()
 	writeLineuparrJSON(w, 202, initialResponse)
+	return false
 }
+
+// This cheap check distinguishes a stale proof from an unavailable capture
+// without projecting review cards or running either matcher.
+func (s *dispatcharrServer) currentImpactCaptureAvailable() bool {
+	inputs := s.lineup.reviewInputsRevision()
+	conn, connected := s.config.Get()
+	s.reviewMu.RLock()
+	snapshot := s.snapshot
+	s.reviewMu.RUnlock()
+	return connected && snapshot.reviewSources != nil && snapshot.reviewInputs != nil &&
+		s.automaticImpactSnapshotCurrent(snapshot, inputs, inputs.config, conn)
+}
+
 func (s *dispatcharrServer) automaticImpactSnapshotCurrent(snapshot dispatcharrMatchSnapshot, inputs reviewInputsRevision, config appconfig.Config, conn dispatcharr.Config) bool {
 	return inputs.config == config && supplementalEvidenceCurrent(snapshot, inputs) && snapshot.warning == "" && !snapshot.fetchedAt.IsZero() && snapshot.dispatcharrFingerprint == conn.Fingerprint() && snapshot.lineupFingerprint == config.Fingerprint() && snapshot.guide == s.lineup.state.GetForSource(config.Fingerprint()) && !s.inventoryDrift(snapshot)
 }
