@@ -227,7 +227,7 @@ func (s *dispatcharrServer) buildSupplementalReview(draft *builder.Draft, config
 		c := current[d.ChannelID]
 		g.ChannelDisplayName, g.ChannelCallSign = reviewDisplayName(c), c.CallSign
 		for _, old := range primary {
-			if old.ChannelID == d.ChannelID && (old.StreamFingerprint == d.StreamFingerprint || supplementalLiteral(old.StreamName) == supplementalLiteral(d.StreamName)) {
+			if old.ChannelID == d.ChannelID && old.DispatcharrFingerprint == d.DispatcharrFingerprint && (old.StreamFingerprint == d.StreamFingerprint || supplementalLiteral(old.StreamName) == supplementalLiteral(d.StreamName)) {
 				g.NeedsReview = true
 				g.ReviewWarning = "A saved primary decision now covers this literal name. Primary policy takes precedence; this supplemental selector is inactive. Undo remains available."
 				break
@@ -265,7 +265,7 @@ func (s *dispatcharrServer) buildSupplementalReview(draft *builder.Draft, config
 		}
 		reviewed := false
 		for _, p := range primary {
-			if p.ChannelID == d.ChannelID && (p.StreamFingerprint == d.StreamFingerprint || supplementalLiteral(p.StreamName) == supplementalLiteral(d.StreamName)) {
+			if p.ChannelID == d.ChannelID && p.DispatcharrFingerprint == d.DispatcharrFingerprint && (p.StreamFingerprint == d.StreamFingerprint || supplementalLiteral(p.StreamName) == supplementalLiteral(d.StreamName)) {
 				reviewed = true
 				break
 			}

@@ -17,6 +17,9 @@ func TestConflictReplacementArchivesOnlyExactScopeAndIsAtomic(t *testing.T) {
 	if err := s.SaveSupplementalDecisions("source", s.ReviewInputToken(), []SupplementalDecision{old, unrelated}, false, write); err != nil {
 		t.Fatal(err)
 	}
+	// History from a different connection stays archived by retention of its
+	// original record; it cannot veto the current connection's replacement.
+	s.store.state.MatchDecisions["foreign"] = MatchDecision{Key: "foreign", ChannelID: old.ChannelID, DispatcharrFingerprint: "previous", StreamName: old.StreamName, Decision: "confirmed"}
 	proposed := old
 	proposed.OperationID = "conflict-op"
 	proposed.Decision = "denied"
@@ -47,6 +50,12 @@ func TestConflictReplacementArchivesOnlyExactScopeAndIsAtomic(t *testing.T) {
 	durable := NewService(reloaded, ServiceOptions{})
 	active := durable.SupplementalDecisions("source")
 	a := reloaded.state.ReplacedReviewChoices
+	if durable.MatchDecisions("source")["foreign"].Decision != "confirmed" {
+		t.Fatal("another connection was changed")
+	}
+	if err := durable.SaveSupplementalDecisions("source", durable.ReviewInputToken(), []SupplementalDecision{proposed}, true, write); err != nil {
+		t.Fatalf("another connection blocked acknowledgement retry: %v", err)
+	}
 	if len(active) != 2 || active[old.Key].Decision != "denied" || active[unrelated.Key].Decision != "confirmed" ||
 		len(a) != 1 || len(a[0].Supplemental) != 1 || a[0].Supplemental[0].Decision != "confirmed" || a[0].Operation != proposed.OperationID {
 		t.Fatalf("invalid active or archived scope: %+v %+v", active, a)
