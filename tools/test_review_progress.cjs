@@ -39,8 +39,47 @@ const code=part('    async function loadMatchReview(', '    async function clear
  await page.evaluate(()=>{reset();fixture.scheduleValidationPoll()});await take('impact');await respond('impact',{state:'complete',rows:[]});await take('review');await checkBar('Loading review results…');assert.equal(await step(),false);
  await respond('review',await model([],2));await take('review');await checkBar('Loading review proposals…');assert.equal(await step(),false);
  const cards=await page.evaluate(()=>[candidate('late'),candidate('later','supplemental')]);await respond('review',await model(cards,2));await page.waitForFunction(()=>document.querySelectorAll('#match-list>.match-card').length===2&&!dispatchBusy);assert.equal(await bar.isVisible(),false);assert.equal(await page.locator('#match-list .confirm-button').first().isEnabled(),true);assert.equal(await page.locator('#export-open').isEnabled(),true);assert.equal(await step(),false);
+ // A terminal validation can retire an offered supplemental card and rotate
+ // admission for the survivors. Keep their order, never obsolete tokens.
+ await page.evaluate(()=>{reset([candidate('removed','supplemental'),candidate('keep-b'),candidate('keep-a')]);fixture.scheduleValidationPoll()});
+ await take('impact');await respond('impact',{state:'complete',rows:[]});await take('review');
+ const rotated=await page.evaluate(()=>({...review([candidate('keep-a'),candidate('keep-b')],2,'complete'),operationScope:'scope-next',decisionTokens:{'keep-a':'op-a-next','keep-b':'op-b-next'}}));
+ await respond('review',rotated);await page.waitForFunction(()=>matchReview.operationScope==='scope-next');
+ assert.deepEqual(await page.locator('#match-list>.match-card').evaluateAll(cards=>cards.map(card=>card.dataset.key)),['keep-b','keep-a']);
+ assert.equal(await page.evaluate(()=>Object.hasOwn(matchReview.decisionTokens,'removed')),false);
+ await page.locator('#match-list .confirm-button').first().click();await take('decision');
+ assert.equal(await page.evaluate(()=>JSON.parse(requests.find(r=>r.options?.method==='POST').options.body).operation),'op-b-next');
+ await respond('decision',{saved:true});await page.waitForFunction(()=>pendingDecisions.size===0);await page.evaluate(()=>stopTimers());
+ // An off-prefix card is not refreshed by a token-only response. Do not let
+ // a matching key submit different members the operator could not see.
+ await page.evaluate(()=>{
+  const keep={...candidate('stable-off-page'),alternatives:[candidate('rotated-alternate')]};
+  reset([candidate('rotated-off-page'),keep]);matchReview.decisionTokens['rotated-alternate']='old-alternate';
+  fixture.scheduleValidationPoll();
+ });
+ await take('impact');await respond('impact',{state:'complete',rows:[]});await take('review');
+ const prefix=await page.evaluate(()=>({...review([candidate('fresh-prefix')],3,'complete'),
+  decisionTokens:{'fresh-prefix':'fresh','stable-off-page':'op-stable-off-page','rotated-off-page':'new-members','rotated-alternate':'new-alternate'}}));
+ await respond('review',prefix);
+ await page.waitForFunction(()=>matchReview.decisionTokens['rotated-off-page']==='new-members');
+ assert.deepEqual(await page.locator('#match-list>.match-card').evaluateAll(cards=>cards.map(card=>card.dataset.key)),['stable-off-page']);
+ assert.equal(await page.evaluate(()=>matchReview.candidates[0].alternatives.length),0);
+ await page.evaluate(()=>stopTimers());
+ // Even if the user clicks during a scope change, the definite 409 causes one
+ // cached review GET after the queue settles, never a duplicate decision POST.
+ await page.evaluate(()=>reset([candidate('stale-offer','supplemental')],1,'idle'));
+ await page.locator('#match-list .confirm-button').click();await take('decision');
+ await page.evaluate(()=>{const request=requests.splice(requests.findIndex(r=>r.options?.method==='POST'),1)[0];request.reject(Object.assign(new Error('Supplemental proposal is no longer current; reload review'),{status:409}));});
+ await page.waitForFunction(()=>pendingDecisions.size===0);
+ assert.equal(await page.locator('#match-list .confirm-button').isDisabled(),true);
+ await take('review');
+ assert.equal(await page.evaluate(()=>requests.find(r=>r.path.includes('/dispatcharr/review')).path.includes('refresh=true')),false);
+ await respond('review',await model(await page.evaluate(()=>[candidate('fresh-offer','supplemental')]),1,'complete'));
+ await page.waitForFunction(()=>!dispatchBusy&&document.querySelector('#match-list>.match-card')?.dataset.key==='fresh-offer');
+ assert.equal(await page.evaluate(()=>requests.some(r=>r.options?.method==='POST')),false);
+ await page.evaluate(()=>stopTimers());
  // Successful terminal zero reconciliation; real conflicts remain incomplete.
- for(const conflict of [false,true]){await page.evaluate(()=>{reset();fixture.scheduleValidationPoll()});await take('impact');await respond('impact',{state:'complete',unresolved:conflict,rows:[]});await take('review');await checkBar('Loading review results…');const terminal=await model();terminal.supplementalImpact={state:'complete',unresolved:conflict,rows:conflict?[{channelNumber:'1',channelName:'Fixture',protectedConflicts:[{name:'Saved'}]}]:[]};await respond('review',terminal);await page.waitForFunction(()=>document.getElementById('supplemental-impact-progress').hidden);assert.equal(await step(),!conflict);if(conflict)assert.match(await page.locator('#supplemental-impact-results').textContent(),/Saved confirmation conflict/)}
+ for(const conflict of [false,true]){await page.evaluate(()=>{reset();fixture.scheduleValidationPoll()});await take('impact');await respond('impact',{state:'complete',unresolved:conflict,rows:[]});await take('review');await checkBar('Loading review results…');const terminal=await model();terminal.supplementalImpact={state:'complete',unresolved:conflict,rows:conflict?[{channelNumber:'1',channelName:'Fixture',protectedConflicts:[{name:'Saved'}]}]:[]};await respond('review',terminal);await page.waitForFunction(()=>document.getElementById('supplemental-impact-progress').hidden);assert.equal(await step(),!conflict);if(conflict){assert.match(await page.locator('#supplemental-impact-results').textContent(),/Saved confirmation conflict/);assert.match(await status.textContent(),/No proposals left.*unresolved matching differences/);assert.equal(await page.locator('#match-reload').isVisible(),false)}}
  // Authoritative review can contain a newer active lifecycle, even with repeated opaque ID.
  await page.evaluate(()=>{reset();fixture.scheduleValidationPoll()});await take('impact');await respond('impact',{id:'same-opaque',state:'complete',rows:[]});await take('review');const active=await model([],0,'running');active.supplementalImpact.id='same-opaque';await respond('review',active);await page.waitForFunction(()=>document.getElementById('supplemental-impact-status').textContent==='Checking saved choices…');await checkBar('Checking saved choices…');assert.equal(await step(),false);await page.evaluate(()=>stopTimers());
  // Read/refill failure and skipped refill stop animation and expose retry.
@@ -85,12 +124,38 @@ const code=part('    async function loadMatchReview(', '    async function clear
   await page.evaluate(older=>older==='success'?heldStatus.resolve({state:'complete',rows:[]}):heldStatus.reject(Error('Synthetic older status failure')),older);await page.waitForTimeout(20);await checkBar('Loading review proposals…');assert.equal(await page.evaluate(()=>requests.filter(r=>r.path.includes('/dispatcharr/review')).length),1,'one owned refill survives the older status');await page.evaluate(()=>fixture.loadWorkflowStatus());assert.equal(await page.evaluate(()=>requests.filter(r=>r.path.includes('/dispatcharr/review')).length),1,'repeated workflow call coalesces while loading');await respond('review',discovered);await page.evaluate(()=>workflowCall);assert.equal(await page.locator('#match-list>.match-card').count(),1);assert.equal(await bar.isVisible(),false);assert.equal(await page.locator('#match-list .confirm-button').isEnabled(),true);assert.equal(await page.locator('#export-open').isEnabled(),true);
   await page.evaluate(()=>window.retainedCard=document.querySelector('#match-list>.match-card'));await startWorkflow();await respond('review',discovered);await page.evaluate(()=>workflowCall);assert.equal(await page.evaluate(()=>retainedCard===document.querySelector('#match-list>.match-card')),true,'terminal repeats keep nonempty page order/nodes');assert.equal(await page.evaluate(()=>requests.length),0,'terminal repeats do not start a refill loop');
  }
+ // A low-limit workflow status read still carries full admission. Retire
+ // a revoked visible offer even though a nonempty page has no progress token.
+ await page.evaluate(()=>reset([candidate('workflow-revoked','supplemental'),candidate('workflow-keep')],2,'running'));
+ await startWorkflow();
+ await respond('review',await model(await page.evaluate(()=>[candidate('workflow-keep')]),1,'complete'));
+ await page.evaluate(()=>workflowCall);
+ assert.deepEqual(await page.locator('#match-list>.match-card').evaluateAll(cards=>cards.map(card=>card.dataset.key)),['workflow-keep']);
+ assert.equal(await page.evaluate(()=>Object.hasOwn(matchReview.decisionTokens,'workflow-revoked')),false);
+ assert.equal(await page.evaluate(()=>requests.length),0,'a surviving offer does not require another read');
  // Authoritative terminal zero reconciles without another fetch; old status cannot revive it.
  for(const older of ['success','failure']){await page.evaluate(()=>{reset();fixture.scheduleValidationPoll()});await take('impact');await page.evaluate(()=>{window.heldStatus=requests.splice(requests.findIndex(r=>r.path.endsWith('/supplemental-impact')),1)[0]});await startWorkflow();await respond('review',await model([],0,'complete'));await page.evaluate(()=>workflowCall);assert.equal(await step(),true);assert.equal(await bar.isVisible(),false);await page.evaluate(older=>older==='success'?heldStatus.resolve({state:'running',rows:[]}):heldStatus.reject(Error('Old status unavailable')),older);await page.waitForTimeout(20);assert.equal(await step(),true);assert.equal(await bar.isVisible(),false);assert.equal(await page.evaluate(()=>requests.length),0)}
  // Failed/skipped workflow refills expose recovery; terminal repeats preserve it until explicit retry.
  for(const outcome of ['failed','skipped']){await page.evaluate(()=>reset());if(outcome==='skipped')await page.evaluate(()=>pendingAlternativeReviews.push({key:'held'}));await startWorkflow();const discovered=await page.evaluate(()=>review([candidate('retry-workflow')],1,'complete'));await respond('review',discovered);if(outcome==='failed'){await take('review');await respond('review','Workflow refill unavailable',true)}await page.evaluate(()=>workflowCall);assert.equal(await bar.isVisible(),false);assert.match(await status.textContent(),/Reload review|Load more/);assert.equal(await page.locator('#match-reload').isVisible(),true);assert.equal(await step(),false);await startWorkflow();await respond('review',discovered);await page.evaluate(()=>workflowCall);assert.equal(await page.evaluate(()=>requests.length),0,'terminal repeat leaves explicit retry rather than reissuing failed work');assert.equal(await page.locator('#match-reload').isVisible(),true);await page.evaluate(()=>pendingAlternativeReviews.length=0);await page.locator('#match-reload').click();await take('review');await checkBar('Loading review proposals…');await respond('review',discovered);await page.waitForFunction(()=>document.querySelectorAll('#match-list>.match-card').length===1&&!dispatchBusy);assert.equal(await bar.isVisible(),false)}
  // A later authoritative terminal zero resolves a prior failed refill without another fetch.
  await page.evaluate(()=>reset());await startWorkflow();await respond('review',await page.evaluate(()=>review([candidate('resolved-later')],1,'complete')));await take('review');await respond('review','Refill unavailable',true);await page.evaluate(()=>workflowCall);assert.equal(await step(),false);await startWorkflow();await respond('review',await model([],0,'complete'));await page.evaluate(()=>workflowCall);assert.equal(await step(),true);assert.equal(await bar.isVisible(),false);assert.equal(await page.locator('#match-reload').isVisible(),false);assert.equal(await page.evaluate(()=>requests.length),0);
+ // Advisory findings take one collapsed line below actionable cards.
+ await page.evaluate(()=>{reset([candidate('actionable')],1,'complete');setImpact({state:'complete',rows:[
+  {channelNumber:'619',channelName:'AccuWeather NY',missed:['619 AccuWeather NY']},
+  {channelNumber:'458',channelName:'Charge!',protectedConflicts:[{name:'Saved Charge!'}]},
+  {channelNumber:'700',channelName:'Action only',extra:['handled by the cards']}
+ ]})});
+ const findings=page.locator('#supplemental-impact-findings');
+ assert.equal(await findings.locator('summary').textContent(),'Review check findings (2)');
+ assert.equal(await findings.locator('#supplemental-impact-results').isVisible(),false);
+ assert.equal(await page.locator('#match-list .confirm-button').isVisible(),true);
+ assert.equal(await page.evaluate(()=>!!(document.querySelector('#match-list').compareDocumentPosition(document.querySelector('#supplemental-impact-findings'))&Node.DOCUMENT_POSITION_FOLLOWING)),true);
+ await findings.locator('summary').click();
+ assert.match(await findings.locator('#supplemental-impact-results').innerText(),/Saved confirmation conflict/);
+ assert.doesNotMatch(await findings.locator('#supplemental-impact-results').innerText(),/Action only/);
+ await page.evaluate(()=>setImpact({state:'complete',rows:[]}));
+ assert.equal(await findings.isVisible(),false);
+ assert.equal(await findings.getAttribute('open'),null);
  // Replacement sources/reset and old load finally cannot mutate a newer presentation.
  for(const change of ['source','reset']){await page.evaluate(()=>reset());await startWorkflow();const discovered=await page.evaluate(()=>review([candidate('obsolete-workflow')],1,'complete'));await respond('review',discovered);await take('review');await page.evaluate(change=>{window.heldRefill=requests.splice(requests.findIndex(r=>r.path.includes('/dispatcharr/review')),1)[0];if(change==='source'){draft={...draft,sourceFingerprint:'B'};fixture.retirePublicationView();fixture.invalidateDispatchReview();draft={...draft,sourceFingerprint:'A'};fixture.retirePublicationView()}else {draft.resetGeneration++;fixture.retirePublicationView()}fixture.invalidateDispatchReview();dispatchBusy=false;matchReview=review();setImpact({state:'running',rows:[]});window.newWorkflowToken=fixture.beginReviewProgress('results')},change);await page.evaluate(()=>heldRefill.resolve(review([candidate('obsolete-workflow')],1,'complete')));await page.evaluate(()=>workflowCall);await checkBar('Loading review results…');assert.equal(await page.locator('#match-list>.match-card').count(),0);assert.equal(await page.evaluate(()=>fixture.ownsReviewProgress(newWorkflowToken)),true);await page.evaluate(()=>fixture.invalidateDispatchReview())}
  // A real local choice while the workflow review is held keeps optimistic/save ownership.

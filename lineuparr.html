@@ -665,9 +665,13 @@
         <div id="supplemental-impact-panel">
           <p id="supplemental-impact-status" role="status" aria-live="polite"></p>
           <div id="supplemental-impact-progress" hidden><progress aria-label="Review checks" aria-describedby="supplemental-impact-status" style="width:100%"></progress></div>
-          <div id="supplemental-impact-results"></div>
         </div>
         <div class="match-list" id="match-list"></div>
+        <details id="supplemental-impact-findings" hidden>
+          <summary id="supplemental-impact-summary">Review check findings</summary>
+          <p class="privacy-note">These findings describe possible matching effects. The check does not change saved confirmations.</p>
+          <div id="supplemental-impact-results"></div>
+        </details>
         <details id="decision-history">
           <summary>Reviewed matches</summary>
           <div class="decision-list" id="decision-list"></div>
@@ -1430,7 +1434,7 @@
         matchReview = review;
         review.supplementalImpact=acceptSupplementalImpact(review.supplementalImpact,publicationOwner,observationRead);
         for (const [key, action] of matchActionState.states || []) {
-          if (action.needsAdmission && review.decisionTokens?.[key] && review.decisionTokens[key] !== action.operation) matchActionState(key, 'failed', {needsAdmission:false,job:null});
+          if (action.needsAdmission && review.decisionTokens?.[key] && (action.staleProposal || review.decisionTokens[key] !== action.operation)) matchActionState(key, 'failed', {needsAdmission:false,staleProposal:false,job:null});
         }
         const refreshAdmission = await reconcileMatchActionStates(review);
         if (requestNumber !== matchReviewRequest || revision !== decisionRevision || epoch !== dispatchReviewEpoch || !samePublicationView(publicationOwner)) return;
@@ -1598,20 +1602,45 @@
       renderSupplementalImpact(impact, token.owner);
     }
     function updateReviewQueue(latest) {
-      // Counts/tokens advance without replacing or reordering an active page.
+      // Keep the active page's order, not offers removed by the server. The
+      // admission map covers all current candidates, including keys off-page.
+      const tokens = latest.decisionTokens || {};
+      if (latest.operationScope) {
+        const visible = new Map((latest.candidates || []).map(candidate => [candidate.key, candidate]));
+        const sameOffer = key => latest.operationScope === matchReview.operationScope &&
+          Object.hasOwn(tokens, key) && tokens[key] === matchReview.decisionTokens?.[key];
+        matchReview.candidates = (matchReview.candidates || []).flatMap(candidate => {
+          if (!Object.hasOwn(tokens, candidate.key)) return [];
+          const fresh = visible.get(candidate.key);
+          if (fresh) return [fresh];
+          // A key can survive changes to its offered members. Never pair a new
+          // token or scope with an old payload that the response did not include.
+          if (!sameOffer(candidate.key)) return [];
+          if (!candidate.alternatives?.length) return [candidate];
+          return [{...candidate, alternatives:candidate.alternatives.filter(alternate => sameOffer(alternate.key))}];
+        });
+        matchReview.operationScope = latest.operationScope;
+        matchReview.decisionTokens = tokens;
+        for (const [key, action] of matchActionState.states || []) {
+          if (action.needsAdmission && action.staleProposal && tokens[key]) matchActionState(key, 'failed', {needsAdmission:false,staleProposal:false,job:null});
+        }
+      }
       matchReview.supplementalImpact=latest.supplementalImpact;
       matchReview.reviewStatus=latest.reviewStatus;
       matchReview.supplemental=latest.supplemental;
       matchReview.supplementalMerged=latest.supplementalMerged;
       matchReview.candidateCount=latest.candidateCount;
       matchReview.candidateStreamCount=latest.candidateStreamCount;
-      matchReview.decisionTokens={...matchReview.decisionTokens,...latest.decisionTokens};
       workflowRemote.dispatch=matchReview;
     }
     async function reconcileWorkflowReview(review, owner, read) {
-      if (!matchReview || !Array.isArray(matchReview.candidates) || matchReview.candidates.length ||
+      if (!matchReview || !Array.isArray(matchReview.candidates) || pendingDecisions.size || els.alternativeDialog.hasAttribute('open') ||
           !['complete','idle'].includes(review?.supplementalImpact?.state) ||
           read.request !== validationAcceptedRead || read.editRevision !== localEditRevision || !samePublicationView(owner)) return;
+      const sameOffer = key => !!review.decisionTokens?.[key] && review.decisionTokens[key] === matchReview.decisionTokens?.[key];
+      if (matchReview.candidates.length && (!review.operationScope ||
+          (matchReview.operationScope === review.operationScope && matchReview.candidates.every(candidate =>
+            sameOffer(candidate.key) && (candidate.alternatives || []).every(alternate => sameOffer(alternate.key)))))) return;
       // A newer accepted terminal read retires older status callbacks. Reuse an
       // owned load/retry instead of starting a second refill or poll loop.
       const latest=mergeSupplementalReview(review);
@@ -1621,6 +1650,13 @@
       clearTimeout(validationPollTimer);
       ++supplementalImpactRequest;
       if (existing && ((!existing.error && existing.phase==='proposals') || (existing.error && !facts.zero))) return;
+      if (matchReview.candidates.length && facts.valid && !(latest.candidateCount === 0 && latest.candidates.length)) {
+        // Progress tokens are only for the empty-list boundary. An active page
+        // still has to drop revoked offers before returning without a spinner.
+        updateReviewQueue(latest);
+        renderMatchReview();
+        if (!reviewQueueFacts().empty || facts.zero) return;
+      }
       const progress=existing || beginReviewProgress('results',owner);
       if (!progress) return;
       progress.pollRequest=null;
@@ -1657,12 +1693,17 @@
       } else if (!writes && facts.zero && active && !token?.error) {
         loading=true; text={queued:'Waiting to check saved choices…',preparing:'Preparing review checks…',running:'Checking saved choices…'}[result.state];
       } else if (!writes && token?.error) text='Review results could not be loaded. Reload review or use Load more to retry.';
+      else if (!writes && facts.zero && ['idle','complete'].includes(result.state) && result.unresolved)
+        text='No proposals left to Confirm or Deny. Review checks found unresolved matching differences. See Review check findings below. Your saved choices are unchanged.';
       if (progress) progress.hidden=!loading;
       if (status.textContent!==text) status.textContent=text;
       renderReviewBoundaryStatus(result);
       const reload = document.getElementById('match-reload');
       if (reload) reload.hidden = !failed && facts.valid && !token?.error && !(typeof loadMatchReview === 'function' && loadMatchReview.failed);
+      const report=document.getElementById('supplemental-impact-findings');
+      const summary=document.getElementById('supplemental-impact-summary');
       const container=document.getElementById('supplemental-impact-results');container.replaceChildren();
+      let findings=0;
       for (const row of result.rows || []) {
         const problems = [];
         for (const [label, values] of [['Missing match',row.missed],['Saved confirmation conflict',row.protectedConflicts],['Same-name conflict',row.sameNameConflicts]]) {
@@ -1670,9 +1711,15 @@
         }
         if (problems.length) {
           const text=document.createElement('p');
-          text.textContent=`${row.channelNumber} ${row.channelName}: ${problems.join('; ')}. Saved confirmations are preserved.`;
+          text.textContent=`${row.channelNumber} ${row.channelName}: ${problems.join('; ')}.`;
           container.append(text);
+          findings++;
         }
+      }
+      if (report && summary) {
+        report.hidden = findings === 0;
+        if (!findings) report.open = false;
+        summary.textContent = `${result.findingsStale ? 'Previous review check findings' : 'Review check findings'} (${findings})`;
       }
     }
     function renderReviewBoundaryStatus(result = matchReview?.supplementalImpact) {
@@ -1724,6 +1771,9 @@
             const terminalRead=validationReadSnapshot(owner);
             const latest=mergeSupplementalReview(await api(`/api/lineuparr/dispatcharr/review?limit=${matchReviewLimit}`));
             if (!current() || pendingDecisions.size) return;
+            // An open popup owns its displayed alternatives and their tokens.
+            // Do not install an admission window beneath it.
+            if (els.alternativeDialog.hasAttribute('open')) {finishReviewProgress(progress,false);return;}
             if (terminalRead.request < validationAcceptedRead || terminalRead.editRevision !== localEditRevision) { finishReviewProgress(progress,false); renderGuidedWorkflow(); return; }
             if (!reviewQueueFacts(latest).valid || (latest.candidateCount === 0 && latest.candidates.length > 0)) throw new Error('Review queue metadata unavailable. Reload review to retry.');
             // New findings update the union count, never replace/re-sort the
@@ -2131,8 +2181,16 @@
           if (result?.saved === true) setOutcome('saved', result);
           else {const error=new Error('Save not yet verified. Check saved state.'); error.uncertain=true; throw error;}
         } catch (error) {
-          if (!error.uncertain) setOutcome('failed', error);
-          else {
+          if (!error.uncertain) {
+            if (error.status === 409 && error.message === 'Supplemental proposal is no longer current; reload review') {
+              // A definite pre-save rejection must not be replayed. Re-admit
+              // the current page only after all queued choices have settled.
+              recoverMatchActions.refreshAdmission = true;
+              error.staleProposal = true;
+              if (matchActionState(key).job === job) matchActionState(key, 'failed', {needsAdmission:true,staleProposal:true});
+            }
+            setOutcome('failed', error);
+          } else {
             if (!current()) {job.retired=true; recoverMatchActions.refreshAdmission=true;}
             matchActionState(key, 'uncertain');
             onUncertain(); renderMatchReview();
@@ -2203,7 +2261,7 @@
                 if (fresh.operationScope === matchReview?.operationScope) {
                   matchReview.decisionTokens={...matchReview.decisionTokens,...fresh.decisionTokens};
                   for (const [key, action] of matchActionState.states || []) {
-                    if (action.needsAdmission && fresh.decisionTokens?.[key] && fresh.decisionTokens[key] !== action.operation) matchActionState(key, 'failed', {needsAdmission:false,job:null});
+                    if (action.needsAdmission && fresh.decisionTokens?.[key] && (action.staleProposal || fresh.decisionTokens[key] !== action.operation)) matchActionState(key, 'failed', {needsAdmission:false,staleProposal:false,job:null});
                   }
                   setDispatchControls();
                 }
@@ -2307,7 +2365,8 @@
           const currentTarget = source === draft.sourceFingerprint && matchReview.reviewStatus === 'current' && draft.channels.some(c => c.id === candidate.channelId && c.included);
           if (decisionEpoch === dispatchReviewEpoch || currentTarget) {
             const restored = matchReview.candidates.find(ownsProposal) || candidate;
-            restored.saveError = `${error.cancelled ? error.transmitted ? 'Earlier save outcome unavailable' : 'Cancelled before sending' : error.uncertain ? 'Save uncertain' : 'Save not acknowledged'}: ${error.message}. Retry or reload to check saved state.`;
+            restored.saveError = error.staleProposal ? 'Choice not saved: this proposal changed. Reloading the current review.' :
+              `${error.cancelled ? error.transmitted ? 'Earlier save outcome unavailable' : 'Cancelled before sending' : error.uncertain ? 'Save uncertain' : 'Save not acknowledged'}: ${error.message}. Retry or reload to check saved state.`;
             restored.alternatives = (restored.alternatives || []).filter(a => draft.channels.some(c => c.id === a.channelId && c.included));
             const nextIndex = matchReview.candidates.findIndex(c => (order.get(c.key) ?? Infinity) > order.get(key));
             if (!matchReview.candidates.some(ownsProposal)) matchReview.candidates.splice(nextIndex < 0 ? matchReview.candidates.length : nextIndex, 0, restored);
@@ -2317,7 +2376,9 @@
           }
           renderMatchReview();
         }
-        showMessage(error.cancelled && error.transmitted ? `Earlier save outcome unavailable for ${candidate.alias}. Check the current saved state.` : `Save not acknowledged for ${candidate.alias}: ${error.message}. Retry the restored item or reload to check the current review.`, true);
+        showMessage(error.staleProposal ? `Choice not saved for ${candidate.alias}: the proposal changed. Review the current card before confirming again.` :
+          error.cancelled && error.transmitted ? `Earlier save outcome unavailable for ${candidate.alias}. Check the current saved state.` :
+          `Save not acknowledged for ${candidate.alias}: ${error.message}. Retry the restored item or reload to check the current review.`, true);
       } finally {
         await finishMatchDecision(key, decisionEpoch, saved, proposalOwner);
       }
