@@ -49,8 +49,7 @@ if(!process.env.REVIEW_REGRESSION_URL){
   assert.equal(await page.evaluate(()=>matchReview.deniedCount),1);
   assert.equal(await page.evaluate(()=>matchReview.candidateCount),0);
   await page.evaluate(async()=>{const old=matchActionState(explicit.key).operation;const saved=matchReview.decisions.find(d=>d.decision==='denied');await clearDecision(saved.key);const r=await fetch('/api/lineuparr/dispatcharr/decision',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:explicit.key,operation:old,decision:'denied'})});if(r.status!==409)throw Error('delayed retry undid Undo');});
-  assert.equal(await page.evaluate(()=>matchReview.deniedCount),0);
-  assert.equal(await page.evaluate(()=>matchReview.candidateCount),1);
+  await page.waitForFunction(()=>matchReview.deniedCount===0&&matchReview.candidateCount===1);
   assert.deepEqual(errors,[]);
   console.log('Real browser→HTTP regression passed: readable current target, concise exact alias, no provenance clutter, validated400 rollback, retry/group counts, lost-ack receipt, Undo and delayed-token fence.');
  }finally{await browser.close()}})().catch(e=>{console.error(e);process.exitCode=1});

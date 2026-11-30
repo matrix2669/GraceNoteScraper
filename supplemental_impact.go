@@ -89,6 +89,10 @@ func (s *dispatcharrServer) impactResponse() supplementalImpactResponse {
 	if lifecycle != "" {
 		response.State = lifecycle
 		response.Message = "Validating saved choices in the background. You can continue reviewing or generate the lineup."
+		if lifecycle == "check-needed" {
+			response.Message = "Undo saved. Review any remaining cards, or run Final check when no cards remain."
+			response.FindingsStale = true
+		}
 		return response
 	}
 	if job == nil {
@@ -140,6 +144,9 @@ func (s *dispatcharrServer) handleSupplementalImpact(w http.ResponseWriter, r *h
 	}
 	s.impactMu.Lock()
 	automatic := s.impactSignal != nil
+	if !automatic && s.impactLifecycle == "check-needed" {
+		s.impactLifecycle = ""
+	}
 	s.impactMu.Unlock()
 	if automatic {
 		s.recoverImpact()
@@ -155,7 +162,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	s.impactLaunchMu.Lock()
 	defer s.impactLaunchMu.Unlock()
 	s.impactMu.Lock()
-	refreshing := s.impactRefreshes > 0
+	refreshing := s.impactRefreshes > 0 || (automatic && s.impactLifecycle == "check-needed")
 	s.impactMu.Unlock()
 	if refreshing {
 		http.Error(w, "Primary refresh has priority", 409)
@@ -273,7 +280,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 	s.impactMu.Lock()
-	if automatic && s.impactRefreshes > 0 {
+	if automatic && (s.impactRefreshes > 0 || s.impactLifecycle == "check-needed") {
 		s.impactMu.Unlock()
 		cancel()
 		http.Error(w, "Primary refresh has priority", 409)

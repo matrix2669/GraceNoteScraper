@@ -374,7 +374,7 @@ func (s *dispatcharrServer) handleSupplementalDecision(w http.ResponseWriter, r 
 			}
 		}
 		s.reviewMu.Unlock()
-		s.signalImpact()
+		s.deferImpactAfterUndo()
 		writeLineuparrJSON(w, 200, map[string]bool{"saved": true})
 		return
 	}
@@ -461,7 +461,9 @@ func (s *dispatcharrServer) handleSupplementalDecision(w http.ResponseWriter, r 
 		return
 	}
 	s.retireReplacedOperations(removed, operation)
-	s.signalImpact()
+	if op.State == "offered" {
+		s.signalDecisionImpact()
+	}
 	writeLineuparrJSON(w, 200, map[string]bool{"saved": true})
 }
 

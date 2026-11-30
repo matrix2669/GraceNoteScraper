@@ -79,6 +79,7 @@ if(!process.env.REVIEW_HANDLER_URL){
      if(matchReview.decisions.some(d=>d.key===undoKey))throw Error('Undo retained group');
      const response=await fetch('/api/lineuparr/dispatcharr/decision',{method:'POST',headers:{'Content-Type':'application/json','X-Builder-Generation':String(draft.resetGeneration||0)},body:JSON.stringify({key:originalKey,operation:originalOperation,decision:'confirmed',tvgIds:[]})});
      if(response.status!==409)throw Error('old token reversed Undo after GET');
+     await loadMatchReview(false,false);
      await decideMatch(originalKey,'denied');
      if(matchActionState(originalKey).state!=='saved')throw Error('fresh choice after Undo failed');
      // A receipt that says not-saved retires the delayed operation, and a

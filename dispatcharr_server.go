@@ -369,7 +369,7 @@ func (s *dispatcharrServer) handleDecision(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		s.retireDecisionOperations(keys)
-		s.signalImpact()
+		s.deferImpactAfterUndo()
 		writeLineuparrJSON(w, http.StatusOK, map[string]bool{"saved": true})
 		return
 	}
@@ -456,7 +456,9 @@ func (s *dispatcharrServer) handleDecision(w http.ResponseWriter, r *http.Reques
 		members[i] = d.Key
 	}
 	s.recordDecisionReceipt(body.Key, body.Decision, committedInputs, admission, candidates, members)
-	s.signalImpact()
+	if !admission.retryOnly {
+		s.signalDecisionImpact()
+	}
 
 	writeLineuparrJSON(w, http.StatusOK, map[string]bool{"saved": true})
 }

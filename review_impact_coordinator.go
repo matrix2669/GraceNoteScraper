@@ -23,9 +23,24 @@ func (s *dispatcharrServer) startImpactCoordinator(ctx context.Context) {
 	s.impactStopped = make(chan struct{})
 	go s.coordinateImpact(s.impactContext, s.impactSignal, s.impactStopped)
 }
-func (s *dispatcharrServer) signalImpact()  { s.requestImpact(false) }
-func (s *dispatcharrServer) recoverImpact() { s.requestImpact(true) }
-func (s *dispatcharrServer) requestImpact(recovery bool) {
+func (s *dispatcharrServer) signalImpact()         { s.requestImpact(false, false) }
+func (s *dispatcharrServer) signalDecisionImpact() { s.requestImpact(false, true) }
+func (s *dispatcharrServer) recoverImpact()        { s.requestImpact(true, true) }
+
+// Undo already changed the durable choice. Discard obsolete validation work
+// without starting another comparison; a later Confirm/Deny or explicit check
+// can claim the next run.
+func (s *dispatcharrServer) deferImpactAfterUndo() {
+	s.impactMu.Lock()
+	defer s.impactMu.Unlock()
+	s.impactDirty++
+	s.impactLifecycle = "check-needed"
+	if s.impact != nil && s.impact.response.State == "running" && s.impact.cancel != nil {
+		s.impact.cancel()
+	}
+}
+
+func (s *dispatcharrServer) requestImpact(recovery, resumeAfterUndo bool) {
 	// Read owner tokens before the scheduler mutex, preserving save lock order.
 	inputs := s.lineup.reviewInputsRevision()
 	state := s.lineup.builder.ReviewStateToken()
@@ -40,7 +55,10 @@ func (s *dispatcharrServer) requestImpact(recovery bool) {
 	if s.impactSignal == nil || s.impactContext.Err() != nil {
 		return
 	}
-	if !recovery && s.impactRequestedKey == key {
+	if s.impactLifecycle == "check-needed" && !resumeAfterUndo {
+		return
+	}
+	if !recovery && s.impactLifecycle != "check-needed" && s.impactRequestedKey == key {
 		return
 	}
 	s.impactRequestedKey = key
@@ -106,6 +124,10 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 			}
 		}
 		s.impactMu.Lock()
+		if s.impactLifecycle == "check-needed" {
+			s.impactMu.Unlock()
+			continue
+		}
 		revision := s.impactDirty
 		s.impactLifecycle = "preparing"
 		s.impactMu.Unlock()
@@ -120,9 +142,11 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 			_ = json.Unmarshal(recorder.Body.Bytes(), &prepared)
 			s.impactMu.Lock()
 			job := s.impact
-			if s.impactDirty == revision {
-				s.impactLifecycle = ""
+			if s.impactDirty != revision {
+				s.impactMu.Unlock()
+				break
 			}
+			s.impactLifecycle = ""
 			if recorder.Code >= 400 {
 				state := "failed"
 				if recorder.Code == 409 {
@@ -180,7 +204,9 @@ func (w *reviewMutationResponse) Write(data []byte) (int, error) {
 }
 func (s *dispatcharrServer) observeReviewMutations(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet || r.Method == http.MethodHead || !strings.HasPrefix(r.URL.Path, "/api/") {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead ||
+			(r.Method == http.MethodDelete && r.URL.Path == "/api/lineuparr/dispatcharr/decision") ||
+			!strings.HasPrefix(r.URL.Path, "/api/") {
 			next.ServeHTTP(w, r)
 			return
 		}

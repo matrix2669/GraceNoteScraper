@@ -117,8 +117,44 @@ const code=part('    async function loadMatchReview(', '    async function clear
  await page.evaluate(()=>{reset();window.progressNode=document.querySelector('#supplemental-impact-progress progress');window.statusChanges=0;window.statusObserver=new MutationObserver(records=>statusChanges+=records.length);statusObserver.observe(document.getElementById('supplemental-impact-status'),{childList:true,characterData:true,subtree:true});for(let i=0;i<5;i++)fixture.renderSupplementalImpact(matchReview.supplementalImpact)});await page.waitForTimeout(0);assert.equal(await page.evaluate(()=>statusChanges),0);assert.equal(await page.evaluate(()=>progressNode===document.querySelector('#supplemental-impact-progress progress')),true);await page.evaluate(()=>statusObserver.disconnect());
  // Actual workflow ingress accepts newer status without an old page render overriding it.
  await page.evaluate(()=>{reset();window.workflow=fixture.loadWorkflowStatus()});await page.waitForFunction(()=>requests.some(r=>r.path==='/api/lineuparr/workflow'));await page.evaluate(()=>{for(const r of requests.splice(0))r.resolve(r.path.includes('/dispatcharr/config')?{configured:true}:{})});await take('review');await respond('review',await model([],0,'preparing'));await page.evaluate(()=>workflow);await page.evaluate(()=>fixture.renderMatchReview());await checkBar('Preparing review checks…');await page.evaluate(()=>stopTimers());
- // The actual Undo handler retires an old indicator immediately when it advances the epoch.
- await page.evaluate(()=>{reset();window.undo=fixture.clearDecision('old-history')});assert.equal(await bar.isVisible(),false);await page.waitForFunction(()=>requests.some(r=>r.options?.method==='DELETE'));await page.evaluate(()=>requests.splice(requests.findIndex(r=>r.options?.method==='DELETE'),1)[0].resolve({}));await take('review');await checkBar('Loading review proposals…');await respond('review',await model([],0,'idle'));await page.evaluate(()=>undo);assert.equal(await bar.isVisible(),false);assert.equal(await step(),true);
+ // Undo awaits only the write. Two ACKed undos share one cached reload,
+ // and the final-check POST belongs solely to the visible explicit button.
+ const final=page.locator('#match-final-check');
+ await page.evaluate(()=>{reset();window.undo=fixture.clearDecision('old-history')});
+ assert.equal(await bar.isVisible(),false);
+ const acknowledgeUndo=async()=>{await page.waitForFunction(()=>requests.some(r=>r.options?.method==='DELETE'));await page.evaluate(()=>requests.splice(requests.findIndex(r=>r.options?.method==='DELETE'),1)[0].resolve({saved:true}));};
+ await acknowledgeUndo();
+ await page.evaluate(()=>undo);
+ assert.equal(await page.evaluate(()=>dispatchBusy),false);
+ await page.evaluate(()=>{window.undo=fixture.clearDecision('other-history')});
+ await acknowledgeUndo();
+ await page.evaluate(()=>undo);
+ await take('review');
+ assert.equal(await page.evaluate(()=>requests.filter(r=>r.path.includes('/dispatcharr/review')).length),1);
+ assert.equal(await page.evaluate(()=>requests.some(r=>r.path.includes('refresh=true')||r.options?.method==='POST')),false);
+ assert.equal(await final.isVisible(),false);
+ await respond('review',await model([],0,'check-needed'));
+ await final.waitFor({state:'visible'});
+ assert.equal(await step(),false);
+ await final.click();
+ await take('impact');
+ assert.equal(await final.isDisabled(),true);
+ assert.equal(await page.evaluate(()=>requests.find(r=>r.path.endsWith('/supplemental-impact')).options.method),'POST');
+ await respond('impact',{state:'queued',rows:[]});
+ await take('impact');
+ assert.equal(await final.isVisible(),false);
+ await respond('impact',{state:'complete',rows:[],unresolved:false});
+ await take('review');
+ await respond('review',await model([],0,'complete'));
+ await page.waitForFunction(()=>fixture.workflowStates().find(s=>s.step===6).complete);
+ assert.equal(await final.isVisible(),false);
+ await page.evaluate(()=>{reset([candidate('still-needs-choice')],1,'check-needed')});
+ assert.equal(await final.isVisible(),false);
+ await page.evaluate(()=>{reset([],1,'check-needed')});
+ assert.equal(await final.isVisible(),false,'off-page cards are not a zero queue');
+ await page.evaluate(()=>{reset([],0,'refresh-required')});
+ assert.equal(await final.isVisible(),false);
+ await page.evaluate(()=>stopTimers());
  // Explicit ownership of finally from a superseded interactive load.
  await page.evaluate(()=>{reset([],1);window.oldLoad=fixture.loadMatchReview(false,true)});await take('review');await page.evaluate(()=>{window.oldLoadRequest=requests.splice(requests.findIndex(r=>r.path.includes('/dispatcharr/review')),1)[0];fixture.invalidateDispatchReview();dispatchBusy=false;matchReview=review();setImpact({state:'running',rows:[]});window.newToken=fixture.beginReviewProgress('results')});await page.evaluate(()=>oldLoadRequest.resolve(review([],0,'complete')));await page.evaluate(()=>oldLoad);await checkBar('Loading review results…');assert.equal(await page.evaluate(()=>fixture.ownsReviewProgress(newToken)),true);
  await page.evaluate(()=>{fixture.retirePublicationView();matchReview=null;fixture.renderMatchReview();stopTimers()});assert.equal(await bar.isVisible(),false);
