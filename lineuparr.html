@@ -1709,9 +1709,8 @@
           !dispatchConfig?.configured || pendingDecisions.size || hasUncertainMatchActions() ||
           els.alternativeDialog?.hasAttribute('open') || !reviewQueueFacts().zero ||
           matchReview?.reviewStatus !== 'current' || matchReview.supplemental?.complete === false) return false;
-      if (['checking-queue','queued','preparing','running','refresh-required','waiting-cards'].includes(result?.state)) return false;
-      return result?.state!=='complete' || !!result?.unresolved ||
-        !!result?.findingsStale || (ownsReviewProgress() && !!reviewProgress.error);
+      if (['checking-queue','queued','preparing','running','refresh-required','waiting-cards','status-unavailable'].includes(result?.state)) return false;
+      return result?.state!=='complete' || !!result?.unresolved || !!result?.findingsStale;
     }
 
     function renderFinalReviewButton(result) {
@@ -1772,6 +1771,8 @@
       else if (result.state==='waiting-cards') text=facts.empty ? 'Proposals are waiting. Reload review if the cards do not appear.' : 'Review remaining proposals before the final check.';
       else if (['check-needed','idle'].includes(result.state) && facts.zero) text='No proposals left to Confirm or Deny. Run Final check when you’re ready.';
       else if (result.state==='check-needed' || (active && facts.valid && !facts.empty)) text='Review any remaining proposals before the final check.';
+      else if (result.state==='status-unavailable') text='Review check status is unavailable. Reload review to check the current status.';
+      else if (result.state==='stale' && facts.zero) text='Saved-choice validation is unavailable because review inputs changed during the check. Run Final check to retry.';
       else if (failed || !facts.valid) text='Saved-choice validation is unavailable. Reload review to update proposals, then run Final check when no proposals remain.';
       else if (!writes && facts.empty && token && !token.error) {
         loading=true; text=token.phase==='results' ? 'Loading review results…' : 'Loading review proposals…';
@@ -1843,7 +1844,7 @@
       const notice=document.getElementById('supplemental-publication-notice');
       if (exportStatus) {
         const active=reviewQueueFacts().zero && ['checking-queue','queued','preparing','running'].includes(result?.state);
-        const failure=['failed','stale','unknown','cancelled','check-needed'].includes(result?.state);
+        const failure=['failed','stale','unknown','cancelled','check-needed','status-unavailable'].includes(result?.state);
         const writes=pendingDecisions.size>0 || hasUncertainMatchActions();
         exportStatus.textContent = writes
           ? (hasUncertainMatchActions()
@@ -1862,6 +1863,18 @@
         notice.hidden=!notice.textContent;
       }
     }
+    async function readValidationStatus(path, current) {
+      try {
+        return await api(path, {cache:'no-store'});
+      } catch (error) {
+        if (!current() || (error.name !== 'TypeError' && ![429,502,503,504].includes(error.status))) throw error;
+        // Retry just this observation. The failed response says nothing about
+        // whether the saved choices were validated on the server.
+        await new Promise(resolve=>setTimeout(resolve,500));
+        if (!current()) throw error;
+        return api(path, {cache:'no-store'});
+      }
+    }
     function scheduleValidationPoll() {
       clearTimeout(validationPollTimer);
       const request=++supplementalImpactRequest, epoch=dispatchReviewEpoch, revision=decisionRevision, source=draft?.sourceFingerprint, owner=publicationViewSnapshot();
@@ -1869,8 +1882,10 @@
         const current=()=>request===supplementalImpactRequest && epoch===dispatchReviewEpoch && revision===decisionRevision && source===draft?.sourceFingerprint && samePublicationView(owner);
         if (!current()) {if (matchReview && ['checking-queue','queued','preparing','running'].includes(matchReview.supplementalImpact?.state)) scheduleValidationPoll();return;}
         const observationRead=validationReadSnapshot(owner);
+        let progress=null, readingResults=false;
         try {
-          const response=await api('/api/lineuparr/dispatcharr/supplemental-impact');
+          const statusCurrent=()=>current() && observationRead.request>=validationAcceptedRead && observationRead.editRevision===localEditRevision;
+          const response=await readValidationStatus('/api/lineuparr/dispatcharr/supplemental-impact',statusCurrent);
           if (!current()) return;
           // This response may describe the previous durable revision while a
           // choice is awaiting acknowledgement. Keep its optimistic state and
@@ -1878,7 +1893,7 @@
           if (pendingDecisions.size) {scheduleValidationPoll();return;}
           const result=acceptSupplementalImpact(response,owner,observationRead);
           if (matchReview) matchReview.supplementalImpact=result;
-          const progress=['complete','idle'].includes(result.state) ? beginReviewProgress('results',owner) : null;
+          progress=['complete','idle'].includes(result.state) ? beginReviewProgress('results',owner) : null;
           renderSupplementalImpact(result,owner);
           if (['checking-queue','queued','preparing','running'].includes(result.state)) scheduleValidationPoll();
           if (workflowRemote.dispatch) workflowRemote.dispatch.supplementalImpact=result;
@@ -1890,8 +1905,10 @@
             await loadMatchReview(false,false,undefined,false,true);
           }
           if (['complete','idle'].includes(result.state) && !pendingDecisions.size) {
+            readingResults=true;
             const terminalRead=validationReadSnapshot(owner);
-            const latest=mergeSupplementalReview(await api(`/api/lineuparr/dispatcharr/review?limit=${matchReviewLimit}`));
+            const resultsCurrent=()=>current() && !pendingDecisions.size && terminalRead.request>=validationAcceptedRead && terminalRead.editRevision===localEditRevision;
+            const latest=mergeSupplementalReview(await readValidationStatus(`/api/lineuparr/dispatcharr/review?limit=${matchReviewLimit}`,resultsCurrent));
             if (!current() || pendingDecisions.size) return;
             // An open popup owns its displayed alternatives and their tokens.
             // Do not install an admission window beneath it.
@@ -1908,13 +1925,21 @@
             if (current() && ['checking-queue','queued','preparing','running'].includes(matchReview?.supplementalImpact?.state)) scheduleValidationPoll();
           }
           renderGuidedWorkflow();
-        } catch (error) {if(current()) {
-          if (ownsReviewProgress(reviewProgress)) finishReviewProgress(reviewProgress,false);
-          const result=acceptSupplementalImpact({state:'failed',message:`Validation status unavailable: ${error.message}. Reload review to recover.`},owner,observationRead);
+        } catch (_) {
+          if (!current()) return;
+          if (readingResults) {
+            // Keep the accepted backend status, but withhold Step 6 completion
+            // until a current cached review reconciles the proposal count.
+            finishReviewProgress(progress,false);
+            renderGuidedWorkflow();
+            return;
+          }
+          if (observationRead.request<validationAcceptedRead || observationRead.editRevision!==localEditRevision) return;
+          const result=acceptSupplementalImpact({state:'status-unavailable'},owner,observationRead);
           if (matchReview) matchReview.supplementalImpact=result;
           if (workflowRemote.dispatch) workflowRemote.dispatch.supplementalImpact=result;
           renderSupplementalImpact(result,owner); renderGuidedWorkflow();
-        }}
+        }
       },500);
     }
 

@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"time"
+
+	"github.com/daniel-widrick/GraceNoteScraper/internal/applog"
 )
 
 // One server-owned worker coalesces changes. The signal is cheap and may only be
@@ -22,9 +24,19 @@ func (s *dispatcharrServer) startImpactCoordinator(ctx context.Context) {
 	s.impactStopped = make(chan struct{})
 	go s.coordinateImpact(s.impactContext, s.impactSignal, s.impactStopped)
 }
-func (s *dispatcharrServer) signalImpact()         { s.requestImpact(false, false) }
-func (s *dispatcharrServer) signalDecisionImpact() { s.requestImpact(false, true) }
-func (s *dispatcharrServer) recoverImpact()        { s.requestImpact(true, true) }
+
+type impactRequest uint8
+
+const (
+	backgroundImpact impactRequest = iota
+	decisionImpact
+	refreshImpact
+	explicitImpact
+)
+
+func (s *dispatcharrServer) signalImpact()         { s.requestImpact(backgroundImpact) }
+func (s *dispatcharrServer) signalDecisionImpact() { s.requestImpact(decisionImpact) }
+func (s *dispatcharrServer) recoverImpact()        { s.requestImpact(explicitImpact) }
 
 // Undo already changed the durable choice. Discard obsolete validation work
 // without starting another comparison; a later Confirm/Deny or explicit check
@@ -33,6 +45,9 @@ func (s *dispatcharrServer) deferImpactAfterUndo() {
 	s.impactMu.Lock()
 	defer s.impactMu.Unlock()
 	s.impactDirty++
+	s.cache.impactDecisionRevision = 0
+	s.cache.impactPromotableRevision = 0
+	s.cache.impactRecoveryGate = nil
 	if s.cache.impactPhaseCancel != nil {
 		s.cache.impactPhaseCancel()
 	}
@@ -42,7 +57,11 @@ func (s *dispatcharrServer) deferImpactAfterUndo() {
 	}
 }
 
-func (s *dispatcharrServer) requestImpact(recovery, resumeAfterUndo bool) {
+func (s *dispatcharrServer) requestImpact(request impactRequest) {
+	fixture := s.cache.impactRequestKeyFixture
+	if fixture != nil {
+		fixture(request, "")
+	}
 	// Read owner tokens before the scheduler mutex, preserving save lock order.
 	inputs := s.lineup.reviewInputsRevision()
 	state := s.lineup.builder.ReviewStateToken()
@@ -52,19 +71,41 @@ func (s *dispatcharrServer) requestImpact(recovery, resumeAfterUndo bool) {
 	snapshot := snapshotIdentity(s.snapshot)
 	s.reviewMu.RUnlock()
 	key := supplementalHash([]any{configurationToken(inputs.config), fmt.Sprintf("%p", inputs.guide), inputs.policy, inputs.index, inputs.tmdb, inputs.choices, state, s.lineup.builder.ExportNameToken(), inventory, snapshot, conn.Fingerprint()})
+	if fixture != nil {
+		fixture(request, key)
+	}
 	s.impactMu.Lock()
 	defer s.impactMu.Unlock()
 	if s.impactSignal == nil || s.impactContext.Err() != nil {
 		return
 	}
-	if s.impactLifecycle == "check-needed" && !resumeAfterUndo {
+	if s.impactLifecycle == "check-needed" && request == backgroundImpact {
 		return
 	}
-	if !recovery && s.impactLifecycle != "check-needed" && s.impactRequestedKey == key {
+	if (request == backgroundImpact || request == decisionImpact) && s.impactLifecycle != "check-needed" && s.impactRequestedKey == key {
+		if request == decisionImpact && s.cache.impactPromotableRevision == s.impactDirty {
+			// Upgrade the current evaluation in place. It may already be
+			// running or waiting on a stale result with the same inputs.
+			s.cache.impactPromotableRevision = 0
+			s.cache.impactDecisionRevision = s.impactDirty
+			if s.impactStatusLocked() == "stale" {
+				s.wakeImpactLocked()
+			}
+		}
 		return
 	}
 	if s.cache.impactPhaseCancel != nil {
 		s.cache.impactPhaseCancel()
+	}
+	s.cache.impactRecoveryGate = nil
+	s.cache.impactDecisionRevision = 0
+	s.cache.impactPromotableRevision = 0
+	nextRevision := s.impactDirty + 1
+	switch request {
+	case decisionImpact:
+		s.cache.impactDecisionRevision = nextRevision
+	case backgroundImpact, refreshImpact:
+		s.cache.impactPromotableRevision = nextRevision
 	}
 	s.impactRequestedKey = key
 	s.impactDirty++
@@ -75,6 +116,10 @@ func (s *dispatcharrServer) requestImpact(recovery, resumeAfterUndo bool) {
 	if s.impact != nil && s.impact.response.State == "running" {
 		s.impact.cancel()
 	}
+	s.wakeImpactLocked()
+}
+
+func (s *dispatcharrServer) wakeImpactLocked() {
 	select {
 	case s.impactSignal <- struct{}{}:
 	default:
@@ -112,44 +157,89 @@ func (s *dispatcharrServer) stopImpactCoordinator() {
 }
 func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan struct{}, stopped chan<- struct{}) {
 	defer close(stopped)
+	var revision uint64
+	var baseline impactRetryInput
+	var retryPending, reportDecision bool
+	var phase string
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-signal:
+		var replay *reviewQueueGeneration
+		if retryPending {
+			fromDecision, retain := s.finishImpactAdmission(revision)
+			if fromDecision && baseline.withoutWorkflow != "" {
+				replay = s.retryWorkflowOnlyImpact(ctx, revision, baseline)
+				reportDecision = true
+			}
+			if !retain {
+				baseline = impactRetryInput{}
+			}
+			retryPending = false
 		}
-		// Quiet period resets on every mutation, bounding a burst to one preparation.
-		timer := time.NewTimer(750 * time.Millisecond)
-	quiet:
-		for {
+		if replay == nil {
+			if reportDecision {
+				s.logIncompleteDecisionCheck(ctx, revision, phase)
+				reportDecision = false
+			}
 			select {
 			case <-ctx.Done():
-				timer.Stop()
 				return
 			case <-signal:
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
+			}
+			// Quiet period resets on every mutation, bounding a burst to one preparation.
+			timer := time.NewTimer(750 * time.Millisecond)
+		quiet:
+			for {
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-signal:
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
 					}
+					timer.Reset(750 * time.Millisecond)
+				case <-timer.C:
+					break quiet
 				}
-				timer.Reset(750 * time.Millisecond)
-			case <-timer.C:
-				break quiet
+			}
+			if before := s.cache.beforeImpactAdmission; before != nil {
+				before()
+			}
+			s.impactMu.Lock()
+			// A buffered wake can describe the revision already sampled after
+			// the quiet period. Only a newly queued revision gets an attempt.
+			if s.impactDirty == revision {
+				// Only a newly granted decision can use a retained baseline.
+				// An ordinary duplicate never gets another initial attempt.
+				retryPending = baseline.withoutWorkflow != "" && s.cache.impactDecisionRevision == revision
+				s.impactMu.Unlock()
+				continue
+			}
+			if s.impactLifecycle != "queued" {
+				s.impactMu.Unlock()
+				baseline = impactRetryInput{}
+				continue
+			}
+			revision = s.impactDirty
+			retryPending = s.canCaptureImpactRetryLocked(revision)
+			s.impactMu.Unlock()
+			baseline = impactRetryInput{}
+			if retryPending && s.canCheckQueue(ctx, revision) {
+				baseline = s.captureImpactRetryInput()
 			}
 		}
-		s.impactMu.Lock()
-		gateRevision := s.impactDirty
-		s.impactMu.Unlock()
-		if !s.finalCheckQueueClear(ctx, gateRevision) {
+		phase = "queue"
+		if !s.finalCheckQueueClearFrom(ctx, revision, replay) {
 			continue
 		}
+		phase = "canonical"
 		s.impactMu.Lock()
-		if s.impactLifecycle == "check-needed" || s.impactDirty != gateRevision {
+		if s.impactLifecycle == "check-needed" || s.impactDirty != revision {
 			s.impactMu.Unlock()
 			continue
 		}
-		revision := s.impactDirty
 		phaseContext, phaseCancel := context.WithCancel(ctx)
 		s.cache.impactPhaseCancel = phaseCancel
 		s.cache.impactPhaseContext = phaseContext
@@ -161,10 +251,12 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 			continue
 		}
 		for attempt := 0; attempt < 2; attempt++ {
+			phase = "queue"
 			// The canonical pass can itself expose new actionable cards.
 			if !s.finalCheckQueueClear(ctx, revision) {
 				break
 			}
+			phase = "supplemental"
 			// Primary refresh owns its own flag. Background preparation never
 			// reserves refreshMu, so a slow draft cannot reject a user Refresh.
 
@@ -226,10 +318,110 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 	}
 }
 
+func (s *dispatcharrServer) canCaptureImpactRetryLocked(revision uint64) bool {
+	return s.cache.impactDecisionRevision == revision || s.cache.impactPromotableRevision == revision
+}
+
+// A stale generic attempt may still receive the acknowledgement for the same
+// inputs. Retain its baseline until that grant or a newer revision arrives.
+func (s *dispatcharrServer) finishImpactAdmission(revision uint64) (decision, retain bool) {
+	s.impactMu.Lock()
+	defer s.impactMu.Unlock()
+	if s.impactDirty != revision {
+		return false, false
+	}
+	if s.cache.impactDecisionRevision == revision {
+		return true, false
+	}
+	if s.cache.impactPromotableRevision == revision {
+		if s.impactStatusLocked() == "stale" {
+			return false, true
+		}
+		s.cache.impactPromotableRevision = 0
+	}
+	return false, false
+}
+
+type impactRetryInput struct {
+	generation      reviewQueueGeneration
+	withoutWorkflow string
+}
+
+func (s *dispatcharrServer) captureImpactRetryInput() impactRetryInput {
+	var evidence impactRetryInput
+	evidence.generation = s.queueGenerationWithState(func() string {
+		strict, withoutWorkflow := s.lineup.builder.ReviewImpactRetryTokens()
+		evidence.withoutWorkflow = withoutWorkflow
+		return strict
+	})
+	return evidence
+}
+
+// Only a still-current decision may retry a stale attempt. Compare everything
+// except workflow progress, then start over with both real empty-queue gates.
+func (s *dispatcharrServer) retryWorkflowOnlyImpact(ctx context.Context, revision uint64, baseline impactRetryInput) *reviewQueueGeneration {
+	s.impactMu.Lock()
+	stale := ctx.Err() == nil && s.impactDirty == revision && s.cache.impactDecisionRevision == revision &&
+		s.impactRefreshes == 0 && s.impactStatusLocked() == "stale"
+	gate := s.cache.impactRecoveryGate
+	s.impactMu.Unlock()
+	if !stale {
+		return nil
+	}
+	current := s.captureImpactRetryInput()
+	expected := baseline.generation
+	if gate != nil && gate.revision == revision && gate.generation.state == expected.state {
+		expected.snapshot = gate.generation.snapshot
+		expected.canonical = gate.generation.canonical
+	}
+	if expected.state == current.generation.state || baseline.withoutWorkflow != current.withoutWorkflow {
+		return nil
+	}
+	expected.state = current.generation.state
+	if expected != current.generation || !s.currentImpactCaptureAvailable() {
+		return nil
+	}
+	s.impactMu.Lock()
+	defer s.impactMu.Unlock()
+	if ctx.Err() != nil || s.impactDirty != revision || s.cache.impactDecisionRevision != revision ||
+		s.impactRefreshes != 0 || s.impactStatusLocked() != "stale" {
+		return nil
+	}
+	s.cache.impactGate = nil
+	s.cache.impactRecoveryGate = nil
+	s.cache.impactDecisionRevision = 0
+	s.impactLifecycle = "checking-queue"
+	return &current.generation
+}
+
+func (s *dispatcharrServer) impactStatusLocked() string {
+	if s.impactLifecycle != "" {
+		return s.impactLifecycle
+	}
+	if s.impact != nil {
+		return s.impact.response.State
+	}
+	return ""
+}
+
+func (s *dispatcharrServer) logIncompleteDecisionCheck(ctx context.Context, revision uint64, phase string) {
+	s.impactMu.Lock()
+	state := s.impactStatusLocked()
+	current := ctx.Err() == nil && s.impactDirty == revision
+	s.impactMu.Unlock()
+	if current && (state == "stale" || state == "failed" || state == "cancelled") {
+		applog.Warnf("Step 6 automatic validation stopped: phase=%s status=%s", phase, state)
+	}
+}
+
 // The displayed page is only a prefix. Check the total over the captured
 // review, fence saves/Undo/refresh, and leave validation dormant while any
 // actionable cards remain. An ordinary GET still cannot enqueue a check.
 func (s *dispatcharrServer) finalCheckQueueClear(ctx context.Context, revision uint64) bool {
+	return s.finalCheckQueueClearFrom(ctx, revision, nil)
+}
+
+func (s *dispatcharrServer) finalCheckQueueClearFrom(ctx context.Context, revision uint64, replay *reviewQueueGeneration) bool {
 	// Check both before waiting for the fallback lock and after acquiring it.
 	// A superseded waiter has no reason to project the full queue.
 	if !s.canCheckQueue(ctx, revision) {
@@ -241,6 +433,10 @@ func (s *dispatcharrServer) finalCheckQueueClear(ctx context.Context, revision u
 		return false
 	}
 	generation := s.queueGeneration()
+	if replay != nil && generation != *replay {
+		s.settleAbandonedQueueCheck(ctx, revision)
+		return false
+	}
 	s.impactMu.Lock()
 	handoff := s.cache.canonicalHandoff
 	s.impactMu.Unlock()
@@ -307,7 +503,7 @@ func (s *dispatcharrServer) settleAbandonedQueueCheck(ctx context.Context, revis
 	s.impactMu.Lock()
 	defer s.impactMu.Unlock()
 	if ctx.Err() == nil && s.impactDirty == revision &&
-		(s.impactLifecycle == "queued" || s.impactLifecycle == "preparing") {
+		(s.impactLifecycle == "queued" || s.impactLifecycle == "preparing" || s.impactLifecycle == "checking-queue") {
 		s.impactLifecycle = "stale"
 	}
 }
@@ -363,6 +559,6 @@ func (s *dispatcharrServer) endImpactRefresh() {
 	resume := s.impactRefreshes == 0
 	s.impactMu.Unlock()
 	if resume {
-		s.recoverImpact()
+		s.requestImpact(refreshImpact)
 	}
 }

@@ -12,16 +12,21 @@ import (
 // Keep the queue/scheduler extension in its owning file, independent of peer
 // server fields on peer owners. It is embedded in the stream cache.
 type reviewQueueState struct {
-	queueMu                sync.Mutex
-	queueEvidence          *reviewQueueEvidence
-	queueProjection        func()                   // actual full union projection instrumentation
-	beforeImpactPublish    func(context.CancelFunc) // deterministic completion fixture seam
-	beforeImpactInstall    func()                   // deterministic gate-to-install fixture seam
-	impactGate             *impactQueueGate         // guarded by impactMu
-	impactPhaseCancel      context.CancelFunc       // guarded by impactMu
-	impactPhaseContext     context.Context          // guarded by impactMu
-	canonicalHandoff       *impactQueueGate         // guarded by impactMu
-	beforeCanonicalPublish func()                   // deterministic publication fixture seam
+	queueMu                  sync.Mutex
+	queueEvidence            *reviewQueueEvidence
+	queueProjection          func()                      // actual full union projection instrumentation
+	beforeImpactPublish      func(context.CancelFunc)    // deterministic completion fixture seam
+	beforeImpactInstall      func()                      // deterministic gate-to-install fixture seam
+	beforeImpactAdmission    func()                      // deterministic debounce-to-admission fixture seam
+	impactGate               *impactQueueGate            // guarded by impactMu
+	impactPhaseCancel        context.CancelFunc          // guarded by impactMu
+	impactPhaseContext       context.Context             // guarded by impactMu
+	impactRequestKeyFixture  func(impactRequest, string) // fixture seam before and after key capture
+	impactPromotableRevision uint64                      // guarded by impactMu
+	impactDecisionRevision   uint64                      // guarded by impactMu
+	impactRecoveryGate       *impactQueueGate            // guarded by impactMu, never an empty-queue lease
+	canonicalHandoff         *impactQueueGate            // guarded by impactMu
+	beforeCanonicalPublish   func()                      // deterministic publication fixture seam
 }
 
 // Evidence comes only from a successful full primary/supplemental union. The
@@ -43,8 +48,12 @@ type reviewQueueEvidence struct {
 }
 
 func (s *dispatcharrServer) queueGeneration() reviewQueueGeneration {
+	return s.queueGenerationWithState(s.lineup.builder.ReviewStateToken)
+}
+
+func (s *dispatcharrServer) queueGenerationWithState(reviewState func() string) reviewQueueGeneration {
 	inputs := s.lineup.reviewInputsRevision()
-	state := s.lineup.builder.ReviewStateToken()
+	state := reviewState()
 	names := s.lineup.builder.ExportNameToken()
 	reset := s.lineup.builder.ResetGeneration()
 	conn, connected := s.config.Get()
@@ -211,6 +220,11 @@ func (s *dispatcharrServer) canonicalQueueLease(parent context.Context, revision
 			// canonical proof in the generation passed to the second gate.
 			successor.generation.snapshot = snapshotIdentity(s.snapshot)
 			successor.generation.canonical = s.currentCanonicalQueueProofLocked()
+			if s.canCaptureImpactRetryLocked(revision) {
+				// Retain only a reference for retry eligibility. The second full
+				// gate still has to establish its own empty proof.
+				s.cache.impactRecoveryGate = &successor
+			}
 			return nil
 		})
 	}
