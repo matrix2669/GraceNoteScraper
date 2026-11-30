@@ -76,17 +76,19 @@ type IdentifierEvidence struct {
 // ServiceIdentityEvidence keeps source/row/pair associations intact. It is
 // separate from flattened alias labels and never authorizes channel removal.
 type ServiceIdentityEvidence struct {
-	Feed           string `json:"feed,omitempty"`
-	ServiceFamily  string `json:"serviceFamily,omitempty"`
-	BindingKind    string `json:"bindingKind,omitempty"`
-	SourceRevision string `json:"sourceRevision,omitempty"`
-	Value          string `json:"value"`
-	SourceID       string `json:"sourceId"`
-	SourceRowID    string `json:"sourceRowId,omitempty"`
-	PeerStationID  string `json:"peerStationId,omitempty"`
-	RootStationID  string `json:"rootStationId,omitempty"`
-	RootLineupKey  string `json:"rootLineupKey,omitempty"`
-	Policy         string `json:"policy"`
+	// PresentationName corrects an editor label without changing retrieval Value.
+	PresentationName string `json:"presentationName,omitempty"`
+	Feed             string `json:"feed,omitempty"`
+	ServiceFamily    string `json:"serviceFamily,omitempty"`
+	BindingKind      string `json:"bindingKind,omitempty"`
+	SourceRevision   string `json:"sourceRevision,omitempty"`
+	Value            string `json:"value"`
+	SourceID         string `json:"sourceId"`
+	SourceRowID      string `json:"sourceRowId,omitempty"`
+	PeerStationID    string `json:"peerStationId,omitempty"`
+	RootStationID    string `json:"rootStationId,omitempty"`
+	RootLineupKey    string `json:"rootLineupKey,omitempty"`
+	Policy           string `json:"policy"`
 }
 
 type DraftChannel struct {
@@ -104,6 +106,9 @@ type DraftChannel struct {
 	PlacementID              string               `json:"placementId,omitempty"`
 	Number                   string               `json:"number"`
 	Name                     string               `json:"name"`
+	CustomName               string               `json:"customName,omitempty"`
+	CustomNameConflict       bool                 `json:"customNameConflict,omitempty"`
+	CustomNameShared         bool                 `json:"customNameShared,omitempty"`
 	OriginalName             string               `json:"originalName"`
 	CallSign                 string               `json:"callSign,omitempty"`
 	Affiliate                string               `json:"affiliate,omitempty"`
@@ -224,10 +229,24 @@ type ExportRowSignatures struct {
 	Categories []string `json:"categories"`
 }
 
+type ChannelNameIdentity struct {
+	StationID   string `json:"stationId"`
+	PlacementID string `json:"placementId"`
+	Number      string `json:"number"`
+	CallSign    string `json:"callSign"`
+}
+
+type CustomNameOverride struct {
+	Name     string              `json:"name"`
+	Identity ChannelNameIdentity `json:"identity"`
+}
+
 type ChannelUpdate struct {
-	Review   *CategoryReview `json:"-"`
-	Included *bool           `json:"included,omitempty"`
-	Category *string         `json:"category,omitempty"`
+	CustomNameIdentity *ChannelNameIdentity `json:"customNameIdentity,omitempty"`
+	CustomName         *string              `json:"customName,omitempty"`
+	Review             *CategoryReview      `json:"-"`
+	Included           *bool                `json:"included,omitempty"`
+	Category           *string              `json:"category,omitempty"`
 }
 
 type ChannelOverride struct {
@@ -270,6 +289,13 @@ type State struct {
 	Channels              map[string]ChannelOverride      `json:"channels,omitempty"`
 	MatchDecisions        map[string]MatchDecision        `json:"matchDecisions,omitempty"`
 	Workflow              WorkflowProgress                `json:"workflow,omitempty"`
+	CustomNameState
+}
+
+// CustomNameState keeps display-only overrides out of decision-state fields.
+type CustomNameState struct {
+	CustomNameSourceFingerprint string                        `json:"customNameSourceFingerprint,omitempty"`
+	CustomNames                 map[string]CustomNameOverride `json:"customNames,omitempty"`
 }
 
 type WorkflowProgress struct {

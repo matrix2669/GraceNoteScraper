@@ -89,6 +89,8 @@ func (s *lineuparrServer) handlePublish(w http.ResponseWriter, r *http.Request) 
 	if !requireJSONContentType(w, r) {
 		return
 	}
+	s.customNameMu.Lock()
+	defer s.customNameMu.Unlock()
 	var request struct {
 		SourceFingerprint string `json:"sourceFingerprint"`
 	}
@@ -112,7 +114,7 @@ func (s *lineuparrServer) handlePublish(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "The active provider changed; reload the builder before exporting", http.StatusConflict)
 		return
 	}
-	data, err := json.MarshalIndent(lineuparrbuilder.ExportFromDraft(draft), "", "  ")
+	data, err := json.MarshalIndent(lineuparrbuilder.ExportCustomizedDraft(draft), "", "  ")
 	if err != nil {
 		http.Error(w, "Unable to create Lineuparr JSON", http.StatusInternalServerError)
 		return

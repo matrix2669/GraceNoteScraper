@@ -362,6 +362,9 @@
     .badge.unresolved { color: var(--warning); background: rgba(246,210,116,.09); }
     .badge.duplicate { color: var(--blue); background: rgba(140,200,255,.09); }
     .channel-actions { flex: 0 1 270px; gap: 8px; align-items: flex-start; }
+    .channel-custom-name { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .channel-custom-name input { width: min(16rem, 100%); }
+    .channel-custom-name .name-conflict { font-size: .85rem; }
     .category-review-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); gap: 18px; padding: 16px 0; border-top: 1px solid var(--line); align-items: center; }
     .category-review-toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; padding-bottom: 14px; }
     .category-review-toolbar label { flex: 1 1 220px; min-width: 0; color: var(--muted); font-size: 11px; }
@@ -2871,7 +2874,7 @@
       // Match review_display.go: eligible exact-station supplemental descriptors
       // first, then a single current service family, then current source name.
       for (const evidence of channel.supplementalEvidence || [])
-        if (evidence.rootStationId===channel.stationId && valid(evidence.value)) return String(evidence.value).trim();
+        if (evidence.rootStationId===channel.stationId && valid(evidence.value)) return String(valid(evidence.presentationName) ? evidence.presentationName : evidence.value).trim();
       const families=new Set((channel.serviceEvidence||[]).filter(e=>e.rootStationId===channel.stationId && e.serviceFamily && e.sourceId && e.sourceRowId && e.sourceRevision && (channel.aliasEvidence||[]).some(a=>a.value===e.value && (a.sources||[]).includes(e.sourceId))).map(e=>e.serviceFamily));
       if (families.size===1 && valid([...families][0])) return [...families][0];
       if (valid(channel.name) && !String(channel.nameSource||'').toLowerCase().startsWith('dispatcharr') && !equivalentChannelNames(channel.name,callSign)) return String(channel.name).trim();
@@ -2904,6 +2907,7 @@
       const callSign = String(channel.callSign || '').trim();
       const name = descriptiveChannelName(channel) || callSign || String(channel.name || '').trim() || String(channel.number || '').trim();
       const region = verifiedChannelRegion(channel);
+      if (channel.customName && !channel.customNameConflict) return callSign && !equivalentChannelNames(callSign, channel.customName) ? `${channel.customName} (${callSign})` : channel.customName;
       let friendly = name;
       if (region === 'east') friendly = friendly.replace(/\s+(?:[-–—]\s*East|\(East\))\s*$/i, '').trim();
       if (region === 'west' && !/\b(east|west|eastern|western|pacific)\b/i.test(friendly)) friendly = `${friendly} West`;
@@ -2920,7 +2924,7 @@
         if (visibility === 'included' && !channel.included) return false;
         if (visibility === 'excluded' && channel.included) return false;
         if (!query) return true;
-        return [channel.number, channel.name, channel.callSign, channel.affiliate, ...(channel.aliases || [])].join(' ').toLowerCase().includes(query);
+        return [channel.number, channel.name, channel.customName, channel.callSign, channel.affiliate, ...(channel.aliases || [])].join(' ').toLowerCase().includes(query);
       });
       visible.sort(channelSortComparator(els.sortOrder.value));
       return visible;
@@ -2986,6 +2990,40 @@
 	  if (channel.needsCategoryReview) badges.append(badge(`Needs category review · priority ${channel.categoryPriority}`, 'unresolved'));
       for (const source of channel.matchedSources || []) if (source !== 'gracenote') badges.append(badge(sourceLabel(source)));
       copy.append(name, meta, badges);
+      const customizeName = document.createElement('div'); customizeName.className = 'channel-custom-name';
+      const nameInput = document.createElement('input'); nameInput.type = 'text';
+      nameInput.maxLength = 255; nameInput.value = channel.customName || ''; nameInput.placeholder = channel.name;
+      nameInput.title = 'Changes the next generated lineup. Run Preview Stream Match before applying it: the new name can change matches and does not rename existing Dispatcharr channels.';
+
+      nameInput.setAttribute('aria-label', `Custom lineup name for ${channel.callSign || channel.name}`);
+      const saveName = document.createElement('button'); saveName.type = 'button'; saveName.textContent = 'Save name';
+      const resetName = document.createElement('button'); resetName.type = 'button'; resetName.textContent = 'Reset name';
+      const refreshNameActions = () => {
+        saveName.disabled = saving || pendingChannelSaves > 0 || channel.customNameShared || nameInput.value.trim() === (channel.customName || '');
+        resetName.disabled = saving || pendingChannelSaves > 0 || !channel.customName;
+      };
+      refreshNameActions();
+      nameInput.disabled = saving || pendingChannelSaves > 0 || !!channel.customNameShared;
+      nameInput.addEventListener('input', refreshNameActions);
+      const submitName = async (value, button) => {
+        if (saving || pendingChannelSaves > 0) return;
+        nameInput.disabled = true; saveName.disabled = true; resetName.disabled = true;
+        await saveChannel(channel, {customName: value}, button);
+      };
+      nameInput.addEventListener('keydown', event => {
+        if (event.key === 'Enter' && !saveName.disabled) {
+          event.preventDefault(); void submitName(nameInput.value, saveName);
+        }
+      });
+      saveName.addEventListener('click', () => submitName(nameInput.value, saveName));
+      resetName.addEventListener('click', () => submitName('', resetName));
+      customizeName.append(nameInput, saveName, resetName);
+      if (channel.customNameShared || channel.customNameConflict) {
+        const warning = document.createElement('span'); warning.className = 'name-conflict';
+        warning.textContent = channel.customNameShared ? 'Shared channel name and group. Resolve the duplicate before renaming.' : 'Name conflicts with another channel; export keeps the original name.';
+        customizeName.append(warning);
+      }
+      copy.append(customizeName);
       const actions = document.createElement('div'); actions.className = 'channel-actions';
       const categoryInput = document.createElement('select'); categoryInput.className = 'category-input'; categoryInput.setAttribute('aria-label', `Category for ${channel.name}`); categoryInput.disabled = saving;
       for (const category of categories()) categoryInput.add(new Option(category, category, category === channel.category, category === channel.category));
@@ -3154,16 +3192,22 @@
       pendingChannelSaves++;
       control.disabled = true; renderSummary();
       try {
-        const saved = await api('/api/lineuparr/channel', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({channelId: channel.id, ...patch}) });
+        const saved = await api('/api/lineuparr/channel', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({channelId: channel.id, ...('customName' in patch ? {sourceFingerprint: editOwner.sourceFingerprint, customNameIdentity: {stationId:channel.stationId || '', placementId:channel.placementId || '', number:channel.number || '', callSign:channel.callSign || ''}} : {}), ...patch}) });
         if (!samePublicationView(editOwner)) return false;
         if ('category' in patch) { channel.categoryReview = saved.categoryReview; channel.categorySource = 'user'; channel.categoryPriority = 1; channel.needsCategoryReview = false; renderCategoryOptions(); }
         if ('included' in patch) { localExportChanges.add('included'); await loadMatchReview(false, false); if (!samePublicationView(editOwner)) return false; }
         if ('category' in patch) localExportChanges.add('categories');
+        if ('customName' in patch) {
+          channel.customName = saved.customName || '';
+          channel.customNameConflict = false;
+          localExportChanges.add('aliases');
+        }
         workflowProgress.customizationSignature = '';
         renderGuidedWorkflow();
         refreshExportSummary();
         scheduleWorkflowRefresh(0);
-        showMessage('Saved.'); setTimeout(() => { if (samePublicationView(editOwner) && els.message.textContent === 'Saved.') showMessage(''); }, 1300);
+        if ('customName' in patch) showMessage('Name saved. Generate the lineup again and run Preview Stream Match before applying it in LineupARR. A new name can change matches or create a new Dispatcharr channel.');
+        else { showMessage('Saved.'); setTimeout(() => { if (samePublicationView(editOwner) && els.message.textContent === 'Saved.') showMessage(''); }, 1300); }
         return true;
       } catch (error) {
         if (!samePublicationView(editOwner)) return false;

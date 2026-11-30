@@ -111,6 +111,10 @@ func (s *lineuparrServer) buildDraft(w http.ResponseWriter, r *http.Request) (*b
 			http.Error(w, "Review changed while reading; reload the draft", 409)
 			return nil, inputsKey.config, nil, false
 		}
+		if err := s.builder.ProjectCustomNames(&draft, inputsKey.config.Fingerprint()); err != nil {
+			http.Error(w, "Unable to prepare custom lineup names", 500)
+			return nil, inputsKey.config, nil, false
+		}
 		return &draft, inputsKey.config, copyReviewInputs(s.draftCache.inputs), true
 	}
 	draft, config, inputs, ok := s.buildDraftUncached(w, r)
@@ -134,6 +138,10 @@ func (s *lineuparrServer) buildDraft(w http.ResponseWriter, r *http.Request) (*b
 		if err == nil {
 			s.draftCache = cachedReviewDraft{key: revision, inputsKey: inputsKey, data: data, lease: draft.AutomaticLease, inputs: copyReviewInputs(inputs), builtAt: time.Now(), sources: draft.SourceCapture}
 		}
+	}
+	if err := s.builder.ProjectCustomNames(draft, config.Fingerprint()); err != nil {
+		http.Error(w, "Unable to prepare custom lineup names", 500)
+		return nil, config, nil, false
 	}
 	return draft, config, inputs, true
 }

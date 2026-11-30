@@ -47,6 +47,9 @@ func resolveReviewDisplayName(c builder.DraftChannel) (string, bool) {
 	// labels only, never aliases or downstream identity proof.
 	for _, e := range c.SupplementalEvidence {
 		if e.RootStationID == c.StationID && valid(e.Value) {
+			if valid(e.PresentationName) {
+				return strings.TrimSpace(e.PresentationName), true
+			}
 			return strings.TrimSpace(e.Value), true
 		}
 	}

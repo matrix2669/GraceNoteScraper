@@ -11,11 +11,18 @@ import (
 var ErrStaleReview = errors.New("review changed; preview affiliate exclusions again")
 
 func (s *StateStore) reviewTokenLocked() string {
-	data, _ := json.Marshal(s.state)
+	state := s.state
+	state.CustomNames = nil
+	state.CustomNameSourceFingerprint = ""
+	return stateToken(state)
+}
+
+func stateToken(state State) string {
+	data, _ := json.Marshal(state)
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
-// ReviewStateToken fences every persisted builder choice, not only decisions.
+// ReviewStateToken fences persisted review state, not export-only custom names.
 func (s *Service) ReviewStateToken() string {
 	s.store.mu.RLock()
 	defer s.store.mu.RUnlock()

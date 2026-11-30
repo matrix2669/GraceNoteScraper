@@ -7,12 +7,14 @@ import (
 	"time"
 )
 
-// ReviewInputToken excludes only saved decisions and workflow bookkeeping.
+// ReviewInputToken excludes export-only custom names, saved decisions and workflow bookkeeping.
 // Confirm can expose a suppressed base alias; Channels therefore stays in it.
 func (s *StateStore) reviewInputTokenLocked() string {
 	state := s.state
 	state.SourceFingerprint = ""
 	state.MatchDecisions = nil
+	state.CustomNames = nil
+	state.CustomNameSourceFingerprint = ""
 	state.SupplementalDecisions = nil
 	state.Workflow = WorkflowProgress{}
 	data, _ := json.Marshal(state)

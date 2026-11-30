@@ -13,19 +13,20 @@ import (
 var verifiedStationCatalogData []byte
 
 type verifiedStationRow struct {
-	ReviewAliases []string `json:"reviewAliases,omitempty"`
-	Attestation   string   `json:"attestation,omitempty"`
-	Feed          string   `json:"feed,omitempty"`
-	CallSigns     []string `json:"callSigns,omitempty"`
-	ServiceFamily string   `json:"serviceFamily,omitempty"`
-	StationID     string   `json:"stationId"`
-	Name          string   `json:"name"`
-	Aliases       []string `json:"aliases"`
-	Category      string   `json:"category,omitempty"`
-	SourceID      string   `json:"sourceId"`
-	Revision      string   `json:"revision"`
-	RowID         string   `json:"rowId"`
-	Path          string   `json:"path"`
+	PresentationName string   `json:"presentationName,omitempty"`
+	ReviewAliases    []string `json:"reviewAliases,omitempty"`
+	Attestation      string   `json:"attestation,omitempty"`
+	Feed             string   `json:"feed,omitempty"`
+	CallSigns        []string `json:"callSigns,omitempty"`
+	ServiceFamily    string   `json:"serviceFamily,omitempty"`
+	StationID        string   `json:"stationId"`
+	Name             string   `json:"name"`
+	Aliases          []string `json:"aliases"`
+	Category         string   `json:"category,omitempty"`
+	SourceID         string   `json:"sourceId"`
+	Revision         string   `json:"revision"`
+	RowID            string   `json:"rowId"`
+	Path             string   `json:"path"`
 }
 
 // ApplyVerifiedStationCatalogs uses audited public registry assertions. It never
@@ -53,7 +54,11 @@ func applyVerifiedStationCatalogs(inputs []InputChannel, includeCategories bool)
 			for i := range inputs {
 				if inputs[i].StationID == row.StationID && stationRowApplies(row, inputs[i]) {
 					for _, value := range row.ReviewAliases {
-						inputs[i].SupplementalEvidence = append(inputs[i].SupplementalEvidence, ServiceIdentityEvidence{Value: value, BindingKind: "user-attested-review-v1", SourceID: row.SourceID, SourceRowID: row.Path + "#" + row.RowID, SourceRevision: row.Revision, RootStationID: row.StationID, Policy: "review-only-user-attested-v1"})
+						label := ""
+						if strings.EqualFold(strings.TrimSpace(value), strings.TrimSpace(row.Name)) {
+							label = row.PresentationName
+						}
+						inputs[i].SupplementalEvidence = append(inputs[i].SupplementalEvidence, ServiceIdentityEvidence{Value: value, PresentationName: label, BindingKind: "user-attested-review-v1", SourceID: row.SourceID, SourceRowID: row.Path + "#" + row.RowID, SourceRevision: row.Revision, RootStationID: row.StationID, Policy: "review-only-user-attested-v1"})
 					}
 				}
 			}

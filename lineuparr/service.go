@@ -532,8 +532,18 @@ func (s *Service) CompleteCustomization(fingerprint, signature string, completed
 }
 
 func (s *Service) UpdateChannel(fingerprint, channelID string, update ChannelUpdate) error {
-	if update.Included == nil && update.Category == nil {
-		return errors.New("included or category is required")
+	if update.Included == nil && update.Category == nil && update.CustomName == nil {
+		return errors.New("included, category or custom name is required")
+	}
+	if update.CustomName != nil {
+		name, err := cleanCustomChannelName(*update.CustomName)
+		if err != nil {
+			return err
+		}
+		update.CustomName = &name
+		if name != "" && (update.CustomNameIdentity == nil || update.CustomNameIdentity.StationID == "" || update.CustomNameIdentity.Number == "") {
+			return errors.New("a verified station and channel number are required for a custom name")
+		}
 	}
 	if update.Category != nil {
 		category := cleanCategory(*update.Category)

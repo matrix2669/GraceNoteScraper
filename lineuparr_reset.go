@@ -57,7 +57,7 @@ func (s *lineuparrServer) handleBuilderReset(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if r.Method == http.MethodGet {
-		writeLineuparrJSON(w, 200, map[string]any{"sourceFingerprint": config.Fingerprint(), "token": s.builder.ReviewStateToken(), "generation": s.builder.ResetGeneration(), "recovery": s.builder.LatestResetRecovery(config.Fingerprint()), "clears": []string{"builder channel inclusion and category overrides", "duplicate keeper choices and alias suppressions", "stream confirmations, denials and inclusion/exclusion decisions", "stream snapshot and derived review state"}, "preserves": []string{"downloaded guide and schedules", "TMDB lookup/category caches and completion settings", "verified reusable station evidence", "provider/source settings and Dispatcharr connection credentials"}})
+		writeLineuparrJSON(w, 200, map[string]any{"sourceFingerprint": config.Fingerprint(), "token": s.builder.BuilderResetToken(), "generation": s.builder.ResetGeneration(), "recovery": s.builder.LatestResetRecovery(config.Fingerprint()), "clears": []string{"builder channel inclusion, category and custom name overrides", "duplicate keeper choices and alias suppressions", "stream confirmations, denials and inclusion/exclusion decisions", "stream snapshot and derived review state"}, "preserves": []string{"downloaded guide and schedules", "TMDB lookup/category caches and completion settings", "verified reusable station evidence", "provider/source settings and Dispatcharr connection credentials"}})
 		return
 	}
 	if !requireJSONContentType(w, r) {
