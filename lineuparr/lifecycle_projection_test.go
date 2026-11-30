@@ -178,3 +178,26 @@ func TestLifecycleCrashAfterDurableCommit(t *testing.T) {
 		t.Fatal("crash backup missing original")
 	}
 }
+
+func TestLifecycleCommitFencesEntirePreparedState(t *testing.T) {
+	svc, plan, _ := preparedLifecycleFixture(t)
+	if err := svc.store.CompleteCustomization("source", "new customization", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// This owner currently hashes all state for review. Simulate an unchanged
+	// matcher-scoped token so the exact state digest must catch the update.
+	plan.expected = svc.ReviewStateToken()
+	before, err := os.ReadFile(svc.store.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := false
+	err = svc.CommitLifecycle(context.Background(), plan, func(write func() error) error {
+		entered = true
+		return write()
+	})
+	after, _ := os.ReadFile(svc.store.path)
+	if !errors.Is(err, ErrStaleReview) || entered || !bytes.Equal(before, after) {
+		t.Fatalf("stale snapshot got past full-state fence: entered=%v err=%v", entered, err)
+	}
+}

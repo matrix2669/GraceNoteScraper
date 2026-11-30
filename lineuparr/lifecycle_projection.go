@@ -26,12 +26,13 @@ type ReviewProjection interface {
 // LifecycleProjection owns a private Service with fresh mutexes. Its state and
 // mutation methods are deliberately not exported to the server.
 type LifecycleProjection struct {
-	owner     *StateStore
-	view      *Service
-	expected  string
-	completed time.Time
-	Result    LifecycleResult
-	keys      []string
+	owner       *StateStore
+	view        *Service
+	expected    string
+	stateDigest string
+	completed   time.Time
+	Result      LifecycleResult
+	keys        []string
 }
 
 func (p *LifecycleProjection) BuildCaptured(c context.Context, l LineupContext, i []InputChannel, s *SourceCapture) (*Draft, error) {
@@ -68,14 +69,18 @@ func (s *Service) PrepareLifecycle(ctx context.Context, source, connection, toke
 		s.store.mu.RUnlock()
 		return nil, ErrStaleReview
 	}
+	_, stateDigest, err := lifecycleBackupIdentity(s.store.state)
 	state := cloneReviewState(s.store.state)
 	s.store.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
 	view := NewService(&StateStore{state: state}, s.options)
 	result, keys, err := view.reconcileLifecycle(ctx, source, connection, token, operation, epoch, started, now, targets, receipt)
 	if err != nil {
 		return nil, err
 	}
-	return &LifecycleProjection{owner: s.store, view: view, expected: token, completed: receipt.CompletedAt(), Result: result, keys: keys}, nil
+	return &LifecycleProjection{owner: s.store, view: view, expected: token, stateDigest: stateDigest, completed: receipt.CompletedAt(), Result: result, keys: keys}, nil
 }
 
 // CommitLifecycle executes the only durable write inside the caller's final
@@ -89,6 +94,15 @@ func (s *Service) CommitLifecycle(ctx context.Context, p *LifecycleProjection, g
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	// The stage replaces the whole builder state and its backup receipt was
+	// derived from that exact snapshot. Matcher tokens may omit owner fields.
+	_, currentDigest, err := lifecycleBackupIdentity(s.store.state)
+	if err != nil {
+		return err
+	}
+	if currentDigest != p.stateDigest {
+		return ErrStaleReview
 	}
 	if !p.completed.IsZero() && (time.Since(p.completed) > time.Minute || time.Now().Before(p.completed)) {
 		return ErrStaleReview
