@@ -296,3 +296,10 @@ func TestQueueEvidenceCompletedImpactCanExposeCardsWithoutSave(t *testing.T) {
 		t.Fatal("completed comparison inherited an earlier empty proof")
 	}
 }
+
+// Canonical composition tests use the same deterministic seams as review tests.
+func (s *dispatcharrServer) setCanonicalQueueFixtureHooks(beforePublish, beforeSupplemental, project func()) {
+	s.cache.beforeCanonicalPublish = beforePublish
+	s.cache.beforeImpactInstall = beforeSupplemental
+	s.cache.queueProjection = project
+}
