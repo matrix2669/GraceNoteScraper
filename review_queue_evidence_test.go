@@ -271,3 +271,24 @@ func TestQueueEvidenceSameChannelConfirmDenyUsesCurrentFullUnion(t *testing.T) {
 		})
 	}
 }
+
+func TestQueueEvidenceCompletedImpactCanExposeCardsWithoutSave(t *testing.T) {
+	s, _ := supplementalServerFixture(t)
+	api := s.client.(*fakeDispatcharrAPI)
+	api.streams = []dispatcharr.Stream{{ID: 91, M3UAccountID: 3, Name: "Unrelated Feed", GroupName: "US | Misc"}}
+	if _, ok := s.buildReview(httptest.NewRecorder(), httptest.NewRequest("GET", "/review", nil), true); !ok {
+		t.Fatal("capture")
+	}
+	var projections atomic.Int32
+	s.cache.queueProjection = func() { projections.Add(1) }
+	if !s.finalCheckQueueClear(context.Background(), 0) {
+		t.Fatal("expected empty")
+	}
+	job := &supplementalImpactJob{inputs: s.lineup.reviewInputsRevision(), snapshot: snapshotIdentity(s.snapshot), connection: s.snapshot.dispatcharrFingerprint, response: supplementalImpactResponse{State: "complete", Fingerprint: "new-effects", Rows: []supplementalImpactRow{{ChannelID: "1001", Extra: []supplementalImpactPhysical{{Name: "Unrelated Feed", AccountID: 3, StreamID: 91}}}}}}
+	s.impactMu.Lock()
+	s.impactCompleted = job
+	s.impactMu.Unlock()
+	if s.finalCheckQueueClear(context.Background(), 0) || s.impactResponse().State != "waiting-cards" || projections.Load() != 2 {
+		t.Fatal("completed comparison inherited an earlier empty proof")
+	}
+}

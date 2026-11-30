@@ -25,6 +25,7 @@ type reviewQueueGeneration struct {
 	inputs                      reviewInputsRevision
 	state, exportNames, derived string
 	reset                       uint64
+	impact                      *supplementalImpactJob
 }
 
 type reviewQueueEvidence struct {
@@ -33,7 +34,19 @@ type reviewQueueEvidence struct {
 }
 
 func (s *dispatcharrServer) queueGeneration() reviewQueueGeneration {
-	return reviewQueueGeneration{s.lineup.reviewInputsRevision(), s.lineup.builder.ReviewStateToken(), s.lineup.builder.ExportNameToken(), s.derivedRevision(), s.lineup.builder.ResetGeneration()}
+	inputs, state, names, derived, reset := s.lineup.reviewInputsRevision(), s.lineup.builder.ReviewStateToken(), s.lineup.builder.ExportNameToken(), s.derivedRevision(), s.lineup.builder.ResetGeneration()
+	// A completed comparison can introduce extra/conflict cards without a
+	// durable mutation. Its immutable publication is part of the union input.
+	s.impactMu.Lock()
+	impact := s.impactCompleted
+	if impact == nil {
+		impact = s.impact
+	}
+	if impact != nil && impact.response.State != "complete" {
+		impact = nil
+	}
+	s.impactMu.Unlock()
+	return reviewQueueGeneration{inputs, state, names, derived, reset, impact}
 }
 
 func queueEvidenceResponse(response dispatcharrReviewResponse) dispatcharrReviewResponse {
