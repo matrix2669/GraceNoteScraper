@@ -20,6 +20,8 @@ type reviewQueueState struct {
 	impactGate             *impactQueueGate         // guarded by impactMu
 	impactPhaseCancel      context.CancelFunc       // guarded by impactMu
 	impactPhaseContext     context.Context          // guarded by impactMu
+	impactDecisionRevision uint64                   // guarded by impactMu
+	impactRecoveryGate     *impactQueueGate         // guarded by impactMu, never an empty-queue lease
 	canonicalHandoff       *impactQueueGate         // guarded by impactMu
 	beforeCanonicalPublish func()                   // deterministic publication fixture seam
 }
@@ -43,8 +45,12 @@ type reviewQueueEvidence struct {
 }
 
 func (s *dispatcharrServer) queueGeneration() reviewQueueGeneration {
+	return s.queueGenerationWithState(s.lineup.builder.ReviewStateToken)
+}
+
+func (s *dispatcharrServer) queueGenerationWithState(reviewState func() string) reviewQueueGeneration {
 	inputs := s.lineup.reviewInputsRevision()
-	state := s.lineup.builder.ReviewStateToken()
+	state := reviewState()
 	names := s.lineup.builder.ExportNameToken()
 	reset := s.lineup.builder.ResetGeneration()
 	conn, connected := s.config.Get()
@@ -211,6 +217,11 @@ func (s *dispatcharrServer) canonicalQueueLease(parent context.Context, revision
 			// canonical proof in the generation passed to the second gate.
 			successor.generation.snapshot = snapshotIdentity(s.snapshot)
 			successor.generation.canonical = s.currentCanonicalQueueProofLocked()
+			if s.cache.impactDecisionRevision == revision {
+				// Retain only a reference for retry eligibility. The second full
+				// gate still has to establish its own empty proof.
+				s.cache.impactRecoveryGate = &successor
+			}
 			return nil
 		})
 	}

@@ -11,11 +11,15 @@ import (
 var ErrStaleReview = errors.New("review changed; preview affiliate exclusions again")
 
 func (s *StateStore) reviewTokenLocked() string {
+	return stateToken(s.reviewStateLocked())
+}
+
+func (s *StateStore) reviewStateLocked() State {
 	state := s.state
 	state.ReplacedReviewChoices = nil
 	state.CustomNames = nil
 	state.CustomNameSourceFingerprint = ""
-	return stateToken(state)
+	return state
 }
 
 func stateToken(state State) string {
@@ -28,6 +32,17 @@ func (s *Service) ReviewStateToken() string {
 	s.store.mu.RLock()
 	defer s.store.mu.RUnlock()
 	return s.store.reviewTokenLocked()
+}
+
+// ReviewImpactRetryTokens identifies workflow-only changes without relaxing
+// ReviewStateToken or any of its publication fences.
+func (s *Service) ReviewImpactRetryTokens() (strict, withoutWorkflow string) {
+	s.store.mu.RLock()
+	defer s.store.mu.RUnlock()
+	state := s.store.reviewStateLocked()
+	strict = stateToken(state)
+	state.Workflow = WorkflowProgress{}
+	return strict, stateToken(state)
 }
 
 // ApplyReviewedDenials atomically appends a reviewed batch without replacing
