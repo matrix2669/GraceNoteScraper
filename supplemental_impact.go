@@ -224,7 +224,9 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 		c.Aliases = remove(c.Aliases, c.SupplementalAliases)
 		c.ExcludedAliases = remove(c.ExcludedAliases, c.SupplementalExcludedAliases)
 	}
-	proposedExport, beforeExport := builder.ExportCustomizedDraft(draft), builder.ExportCustomizedDraft(&baseline)
+	// The baseline uses internal names; the proposed pass must also prove
+	// the effect of default and edited export labels, not only alias changes.
+	proposedExport, beforeExport := builder.ExportCustomizedDraft(draft), builder.ExportFromDraft(&baseline)
 	// Capture serialization date once, outside the key's scheduling identity.
 	proposedExport.Date = snapshot.fetchedAt.UTC().Format("2006-01-02")
 	beforeExport.Date = proposedExport.Date
@@ -239,7 +241,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 		}
 	}
 	job := &supplementalImpactJob{inputs: inputs, snapshot: snapshotIdentity(snapshot), inventory: s.inventoryObservationToken(), state: state, connection: conn.Fingerprint(), exportNameToken: exportNameToken, reset: s.lineup.builder.ResetGeneration(), done: make(chan struct{})}
-	key := supplementalHash([]any{request, job.snapshot, job.inventory, state, configurationToken(config), conn.Fingerprint(), inputs.policy, inputs.index, inputs.tmdb, inputs.choices, fmt.Sprintf("%p", inputs.guide), matcher.Revision, dispatcharr.ImpactProfile, dispatcharr.SupplementalRevision})
+	key := supplementalHash([]any{request, job.snapshot, job.inventory, state, job.exportNameToken, configurationToken(config), conn.Fingerprint(), inputs.policy, inputs.index, inputs.tmdb, inputs.choices, fmt.Sprintf("%p", inputs.guide), matcher.Revision, dispatcharr.ImpactProfile, dispatcharr.SupplementalRevision})
 	job.response = supplementalImpactResponse{ID: rand.Text(), Fingerprint: key, JSONHash: supplementalHash(json.RawMessage(proposed)), InventoryHash: snapshot.inventoryDigest, ConsumerRevision: matcher.Revision, Profile: dispatcharr.ImpactProfile, State: "running", Rows: []supplementalImpactRow{}, Message: "Checking prospective JSON against the same immutable successful inventory. Ordinary choices remain available."}
 	if !s.impactCurrent(job) {
 		http.Error(w, "Review changed while preparing impact; retry after your batch", 409)
