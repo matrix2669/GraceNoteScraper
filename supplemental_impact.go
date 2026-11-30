@@ -275,7 +275,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	primary := s.lineup.builder.MatchDecisions(config.Fingerprint())
 	run := s.impactRunner
 	if run == nil {
-		run = dispatcharr.CheckSupplementalImpact
+		run = s.impactCache.Check
 	}
 	go func() {
 		defer close(job.done)

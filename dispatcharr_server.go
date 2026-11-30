@@ -54,6 +54,7 @@ type dispatcharrServer struct {
 	impactRefreshes                      int
 	impactLifecycle                      string
 	impact                               *supplementalImpactJob
+	impactCache                          dispatcharr.ImpactCache
 	impactRunner                         func(context.Context, dispatcharr.ImpactRequest) (dispatcharr.ImpactResult, error)
 	supplementalMu                       sync.Mutex
 	supplementalPreparation              supplementalPreparation

@@ -41,8 +41,16 @@ type ImpactResult struct {
 // CheckSupplementalImpact is invoked only by the explicit impact action. The
 // unchanged matcher/alias modules run in a separate, bounded, one-shot process.
 func CheckSupplementalImpact(ctx context.Context, request ImpactRequest) (ImpactResult, error) {
+	return checkSupplementalImpact(ctx, request, nil)
+}
+
+func checkSupplementalImpact(ctx context.Context, request ImpactRequest, cache *ImpactCache) (ImpactResult, error) {
 	var result ImpactResult
-	payload, err := json.Marshal(request)
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	generation, rows := cache.snapshot(request.Streams)
+	payload, err := json.Marshal(impactWireRequest{ImpactRequest: request, RowCache: rows, ReturnKeys: cache != nil})
 	if err != nil {
 		return result, err
 	}
@@ -78,11 +86,17 @@ func CheckSupplementalImpact(ctx context.Context, request ImpactRequest) (Impact
 		}
 		return result, fmt.Errorf("consumer impact failed (Python 3 required): %w", err)
 	}
-	if err = json.Unmarshal(output.Bytes(), &result); err != nil {
+	var wire impactWireResult
+	if err = json.Unmarshal(output.Bytes(), &wire); err != nil {
 		return result, err
 	}
-	if result.Revision != matcher.Revision {
+	if wire.Revision != matcher.Revision {
 		return result, errors.New("unexpected impact consumer revision")
 	}
+	if err := run.Err(); err != nil {
+		return result, err
+	}
+	cache.remember(run, generation, wire)
+	result = ImpactResult{Baseline: impactMatches(wire.Baseline), Proposed: impactMatches(wire.Proposed), Revision: wire.Revision}
 	return result, nil
 }

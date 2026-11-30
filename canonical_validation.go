@@ -311,7 +311,7 @@ func (s *dispatcharrServer) validateCanonicalNames(parent context.Context) {
 	leads := []canonicalLead{}
 	run := s.impactRunner
 	if run == nil {
-		run = dispatcharr.CheckSupplementalImpact
+		run = s.impactCache.Check
 	}
 	if len(selected) > 0 {
 		all, err := cloneCanonicalDraft(baseline)

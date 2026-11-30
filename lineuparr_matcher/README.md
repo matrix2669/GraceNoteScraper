@@ -44,10 +44,10 @@ provenance test, and run Go/Python integration tests against the intended
 consumer revision. Existing saved reviews retain their historical revision;
 use Undo and refresh to review them with the new matcher.
 
-## Explicit supplemental impact adapter
+## Exact export-impact adapter
 
-`impact_runner.py` is a separate GraceNoteScraper adapter invoked only by the
-explicit batched supplemental export-impact action. It serializes/decodes real
+`impact_runner.py` is a separate GraceNoteScraper adapter invoked by the
+background name and supplemental validation workers. It decodes real
 export JSON, runs baseline and prospective lineups at Exact95 against the same
 captured names and group-country metadata, and returns names without assigning
 scores to supplemental proposals. The primary runner is unchanged.
@@ -63,6 +63,16 @@ consumer's built-in and country aliases. SHA-256:
 Its upstream MIT license is the included LICENSE. The explicit profile uses
 specific numbering (no number boost), embedded aliases, quality filtering off,
 and no custom aliases/settings. Missing group-country metadata is reported.
-Ordinary reads, decisions and exports never invoke this adapter. The same process
+A comparison reuses the same in-process normalization and exact row matches
+across its before/after phases. Across successful checks, a bounded in-memory
+cache in the owning review server is scoped to one exact captured stream list
+and its group-country data. Reuse requires the same name, matching country,
+effective pooled aliases and exclusions. The adapter still emits each row's
+current category, number and position. A changed stream list clears entries;
+late, failed and cancelled runs do not populate a newer cache. The cache is not
+a validation receipt, and does not bypass any review snapshot or save guard.
+
+Ordinary reads or exports do not launch the adapter. Durable decisions can
+queue the background validator without waiting for it. The same process
 isolation, deadline and bounded-output rules apply. Cancellation/failure never
 writes decisions or publishes a lineup.
