@@ -216,3 +216,58 @@ func TestCachedBrowsingNeverFetchesInventoryOrScoresPrimary(t *testing.T) {
 		t.Fatalf("observations started work: primary=%d inventory=%d union=%d", primary.Load(), api.streamCalls, union.Load())
 	}
 }
+
+// A choice can alter another proposal on the same channel. Never carry an
+// earlier empty/count witness across either Confirm or Deny, even in a burst.
+func TestQueueEvidenceSameChannelConfirmDenyUsesCurrentFullUnion(t *testing.T) {
+	for _, decision := range []string{"confirmed", "denied"} {
+		t.Run(decision, func(t *testing.T) {
+			s, _ := supplementalServerFixture(t)
+			api := s.client.(*fakeDispatcharrAPI)
+			api.streams = append(api.streams, dispatcharr.Stream{ID: 7, M3UAccountID: 3, Name: "US| Two Network FHD", GroupName: "US| Entertainment"})
+			build, ok := s.buildReview(httptest.NewRecorder(), httptest.NewRequest("GET", "/review", nil), true)
+			if !ok {
+				t.Fatal("fixture capture")
+			}
+			view := build.response
+			same := []supplementalGroup{}
+			target := view.Supplemental.Candidates[0].ChannelID
+			for _, g := range view.Supplemental.Candidates {
+				if g.ChannelID == target {
+					same = append(same, g)
+				}
+			}
+			if len(same) < 2 {
+				t.Fatalf("fixture needs same-channel alternatives, got %d", len(same))
+			}
+			fetches := api.streamCalls
+			var projected atomic.Int32
+			s.cache.queueProjection = func() { projected.Add(1) }
+			for _, group := range same[:2] {
+				body := supplementalSaveBody(view, group)
+				body["decision"] = decision
+				if w := supplementalRequest(t, s, "POST", "/decision", body); w.Code != 200 {
+					t.Fatal(w.Code, w.Body.String())
+				}
+				before := projected.Load()
+				if s.finalCheckQueueClear(context.Background(), 0) {
+					t.Fatal("same-channel save hid other current/off-page offers")
+				}
+				if projected.Load() != before+1 {
+					t.Fatal("changed generation did not use a full fallback")
+				}
+				if s.finalCheckQueueClear(context.Background(), 0) || projected.Load() != before+1 {
+					t.Fatal("same-generation gate failed to coalesce")
+				}
+				next, valid := s.buildReview(httptest.NewRecorder(), httptest.NewRequest("GET", "/review?limit=1", nil), false)
+				if !valid {
+					t.Fatal("cached admission")
+				}
+				view = next.response
+			}
+			if api.streamCalls != fetches {
+				t.Fatal("decision or gate fetched inventory")
+			}
+		})
+	}
+}
