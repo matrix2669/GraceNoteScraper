@@ -97,8 +97,11 @@ func (s *dispatcharrServer) impactResponse() supplementalImpactResponse {
 			response.FindingsStale = true
 		case "refresh-required":
 			response.Message = "Refresh streams to rebuild the current review before final validation."
+		case "stale":
+			response.Message = "Review inputs changed during the check. Review remaining cards, or run Final check when none remain."
+			response.FindingsStale = true
 		case "failed":
-			response.Message = "Could not check the current review queue. Reload review to retry."
+			response.Message = "Could not check the current review queue. Review remaining cards, or run Final check to retry."
 		case "check-needed":
 			response.Message = "Undo saved. Review any remaining cards, or run Final check when no cards remain."
 			response.FindingsStale = true

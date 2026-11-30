@@ -201,6 +201,11 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 			}
 		}
 		phaseCancel()
+		s.impactMu.Lock()
+		s.cache.impactPhaseCancel = nil
+		s.cache.impactPhaseContext = nil
+		s.cache.canonicalHandoff = nil
+		s.impactMu.Unlock()
 	}
 }
 
@@ -208,20 +213,24 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 // review, fence saves/Undo/refresh, and leave validation dormant while any
 // actionable cards remain. An ordinary GET still cannot enqueue a check.
 func (s *dispatcharrServer) finalCheckQueueClear(ctx context.Context, revision uint64) bool {
-	// Reject deferred/superseded work before any projection, then serialize the
-	// fallback so the two phase gates can share a complete same-generation union.
-	s.impactMu.Lock()
-	blocked := s.impactDirty != revision || s.impactLifecycle == "check-needed" || s.impactRefreshes != 0 || ctx.Err() != nil
-	if s.impactDirty == revision && s.impactLifecycle != "check-needed" && s.impactRefreshes != 0 && ctx.Err() == nil {
-		s.impactLifecycle = "refresh-required"
-	}
-	s.impactMu.Unlock()
-	if blocked {
+	// Check both before waiting for the fallback lock and after acquiring it.
+	// A superseded waiter has no reason to project the full queue.
+	if !s.canCheckQueue(ctx, revision) {
 		return false
 	}
 	s.cache.queueMu.Lock()
 	defer s.cache.queueMu.Unlock()
+	if !s.canCheckQueue(ctx, revision) {
+		return false
+	}
 	generation := s.queueGeneration()
+	s.impactMu.Lock()
+	handoff := s.cache.canonicalHandoff
+	s.impactMu.Unlock()
+	if handoff != nil && handoff.revision == revision && handoff.generation != generation {
+		s.settleAbandonedQueueCheck(ctx, revision)
+		return false
+	}
 	w := httptest.NewRecorder()
 	var response dispatcharrReviewResponse
 	ok := false
@@ -236,6 +245,7 @@ func (s *dispatcharrServer) finalCheckQueueClear(ctx context.Context, revision u
 		}
 	}
 	if generation != s.queueGeneration() {
+		s.settleAbandonedQueueCheck(ctx, revision)
 		return false
 	}
 	s.impactMu.Lock()
@@ -256,6 +266,30 @@ func (s *dispatcharrServer) finalCheckQueueClear(ctx context.Context, revision u
 		return true
 	}
 	return false
+}
+
+func (s *dispatcharrServer) canCheckQueue(ctx context.Context, revision uint64) bool {
+	s.impactMu.Lock()
+	defer s.impactMu.Unlock()
+	if ctx.Err() != nil || s.impactDirty != revision || s.impactLifecycle == "check-needed" {
+		return false
+	}
+	if s.impactRefreshes != 0 {
+		s.impactLifecycle = "refresh-required"
+		return false
+	}
+	return true
+}
+
+// Input-only mutations may supersede a projection without sending another
+// signal. Retire just the current active status and allow explicit Final check.
+func (s *dispatcharrServer) settleAbandonedQueueCheck(ctx context.Context, revision uint64) {
+	s.impactMu.Lock()
+	defer s.impactMu.Unlock()
+	if ctx.Err() == nil && s.impactDirty == revision &&
+		(s.impactLifecycle == "queued" || s.impactLifecycle == "preparing") {
+		s.impactLifecycle = "stale"
+	}
 }
 
 // Observe successful mutating handlers once they have released their own locks.

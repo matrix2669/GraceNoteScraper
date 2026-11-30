@@ -19,6 +19,7 @@ type reviewQueueState struct {
 	impactGate             *impactQueueGate   // guarded by impactMu
 	impactPhaseCancel      context.CancelFunc // guarded by impactMu
 	impactPhaseContext     context.Context    // guarded by impactMu
+	canonicalHandoff       *impactQueueGate   // guarded by impactMu
 	beforeCanonicalPublish func()             // deterministic publication fixture seam
 }
 
@@ -186,7 +187,7 @@ func (s *dispatcharrServer) whileImpactGate(ctx context.Context, action func()) 
 
 // Called by the canonical owner at the original gate-to-worker handoff. The
 // phase context cancels canonical work immediately when Undo defers the check.
-func (s *dispatcharrServer) canonicalQueueLease(parent context.Context, revision uint64) (context.Context, func() bool, func(context.Context, reviewAdmission, string, string, func()) bool) {
+func (s *dispatcharrServer) canonicalQueueLease(parent context.Context, revision uint64) (context.Context, func() bool, func(context.Context, reviewAdmission, string, string, func()) bool, func() bool) {
 	s.impactMu.Lock()
 	phase := s.cache.impactPhaseContext
 	s.impactMu.Unlock()
@@ -194,16 +195,39 @@ func (s *dispatcharrServer) canonicalQueueLease(parent context.Context, revision
 		parent = phase
 	}
 	ctx := s.withImpactGate(parent, revision)
-	return ctx, func() bool { return s.impactGateCurrent(ctx) }, func(runCtx context.Context, admission reviewAdmission, state, connection string, install func()) bool {
-		gate, ok := ctx.Value(impactQueueGateKey{}).(impactQueueGate)
-		if !ok || !gate.matchesWork(admission, state, connection) {
+	gate, valid := ctx.Value(impactQueueGateKey{}).(impactQueueGate)
+	successor := gate
+	current := func() bool { return s.impactGateCurrent(ctx) }
+	publish := func(runCtx context.Context, admission reviewAdmission, state, connection string, install func()) bool {
+		if !valid || !gate.matchesWork(admission, state, connection) {
 			return false
 		}
 		if s.cache.beforeCanonicalPublish != nil {
 			s.cache.beforeCanonicalPublish()
 		}
-		return s.whileImpactGate(runCtx, install)
+		return s.whileImpactGate(runCtx, func() {
+			install()
+			// Only this worker's publication may replace its snapshot and
+			// canonical proof in the generation passed to the second gate.
+			successor.generation.snapshot = snapshotIdentity(s.snapshot)
+			successor.generation.canonical = s.currentCanonicalQueueProofLocked()
+		})
 	}
+	handoff := func() bool {
+		if !valid || successor.generation != s.queueGeneration() {
+			return false
+		}
+		s.impactMu.Lock()
+		defer s.impactMu.Unlock()
+		if ctx.Err() != nil || !s.impactGateScheduledLocked(gate) {
+			return false
+		}
+		if phase != nil {
+			s.cache.canonicalHandoff = &successor
+		}
+		return true
+	}
+	return ctx, current, publish, handoff
 }
 
 // A worker must prepare against the queue that admitted it as well as recheck
