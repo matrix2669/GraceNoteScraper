@@ -162,7 +162,7 @@ func canonicalSafeDelta(d canonicalDelta) bool {
 // are checked together, not one full process per proposal.
 func (s *dispatcharrServer) validateCanonicalNames(parent context.Context) {
 	s.impactMu.Lock()
-	if s.impactRefreshes > 0 {
+	if s.impactRefreshes > 0 || s.impactLifecycle == "check-needed" {
 		s.impactMu.Unlock()
 		return
 	}
@@ -311,7 +311,7 @@ func (s *dispatcharrServer) validateCanonicalNames(parent context.Context) {
 	leads := []canonicalLead{}
 	run := s.impactRunner
 	if run == nil {
-		run = dispatcharr.CheckSupplementalImpact
+		run = s.impactCache.Check
 	}
 	if len(selected) > 0 {
 		all, err := cloneCanonicalDraft(baseline)

@@ -31,6 +31,9 @@ type supplementalImpactRow struct {
 	Missed             []supplementalImpactPhysical `json:"missed"`
 	ProtectedConflicts []string                     `json:"protectedConflicts"`
 	SameNameConflicts  []string                     `json:"sameNameConflicts"`
+	Unavailable        []string                     `json:"unavailable,omitempty"`
+	NoMatch            bool                         `json:"noMatch,omitempty"`
+	Recheck            []supplementalImpactPhysical `json:"recheck,omitempty"`
 }
 type supplementalImpactResponse struct {
 	FindingsStale    bool                    `json:"findingsStale,omitempty"`
@@ -275,7 +278,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	primary := s.lineup.builder.MatchDecisions(config.Fingerprint())
 	run := s.impactRunner
 	if run == nil {
-		run = dispatcharr.CheckSupplementalImpact
+		run = s.impactCache.Check
 	}
 	go func() {
 		defer close(job.done)
@@ -423,58 +426,98 @@ func compareSupplementalImpact(draft *builder.Draft, inventory []dispatcharr.Ide
 			phase.dest[entries[r.EntryIndex].ChannelID] = set
 		}
 	}
+	byLiteral := make(map[string][]dispatcharr.IdentityStream)
+	currentCounts := make(map[string]int)
+	seenPhysical := make(map[supplementalImpactPhysical]bool)
+	physicalInventory := make([]dispatcharr.IdentityStream, 0, len(inventory))
+	for _, stream := range inventory {
+		key := supplementalLiteral(stream.Name)
+		physical := supplementalImpactPhysical{stream.Name, stream.AccountID, stream.ID}
+		if seenPhysical[physical] {
+			continue
+		}
+		seenPhysical[physical] = true
+		physicalInventory = append(physicalInventory, stream)
+		byLiteral[key] = append(byLiteral[key], stream)
+		currentCounts[key]++
+	}
 	rows := []supplementalImpactRow{}
 	for _, c := range draft.Channels {
 		if !c.Included {
 			continue
 		}
-		selectedNames := map[string]bool{}
-		selectedCounts := map[string]int{}
 		selectedFingerprints := map[string]bool{}
-		currentCounts := map[string]int{}
+		selectedCounts := map[string]int{}
+		selectedNames := map[string]bool{}
+		confirmedNames := map[string]bool{}
 		deniedNames := map[string]bool{}
 		saved := []builder.SupplementalDecision{}
 		for _, d := range decisions {
 			if d.ChannelID == c.ID && d.StationID == c.StationID && d.PlacementID == c.PlacementID && d.RawCallSign == c.CallSign && d.DispatcharrFingerprint == connection {
 				saved = append(saved, d)
-				if d.Decision == "confirmed" {
-					selectedFingerprints[supplementalLiteral(d.StreamName)+"\x00"+d.StreamFingerprint] = true
-					selectedNames[supplementalLiteral(d.StreamName)] = true
-					selectedCounts[supplementalLiteral(d.StreamName)]++
-				} else {
-					deniedNames[supplementalLiteral(d.StreamName)] = true
+				key := supplementalLiteral(d.StreamName)
+				switch d.Decision {
+				case "confirmed":
+					selectedFingerprints[key+"\x00"+d.StreamFingerprint] = true
+					selectedCounts[key]++
+					selectedNames[key] = true
+					confirmedNames[key] = true
+				case "denied":
+					deniedNames[key] = true
 				}
 			}
 		}
 		row := supplementalImpactRow{ChannelID: c.ID, ChannelName: c.Name, ChannelNumber: c.Number, Selected: []supplementalImpactPhysical{}, Matched: []supplementalImpactPhysical{}, Extra: []supplementalImpactPhysical{}, Missed: []supplementalImpactPhysical{}, ProtectedConflicts: []string{}, SameNameConflicts: []string{}}
 		baseline, proposed := before[c.ID], after[c.ID]
-		for _, stream := range inventory {
-			currentCounts[supplementalLiteral(stream.Name)]++
+		row.NoMatch = len(proposed) == 0
+		proposedLiterals := make(map[string]bool, len(proposed))
+		for name := range proposed {
+			proposedLiterals[supplementalLiteral(name)] = true
 		}
+		allMatched := func(key string) bool {
+			for _, stream := range byLiteral[key] {
+				if !proposed[stream.Name] {
+					return false
+				}
+			}
+			return true
+		}
+		recheck := map[string]bool{}
+		supplementalDenies := map[string]bool{}
 		for _, d := range saved {
-			if d.Decision == "confirmed" {
+			key := supplementalLiteral(d.StreamName)
+			switch d.Decision {
+			case "confirmed":
 				physical := supplementalImpactPhysical{d.StreamName, d.M3UAccountID, d.StreamID}
 				row.Selected = append(row.Selected, physical)
-				present, matchedName := false, true
-				for _, stream := range inventory {
-					if supplementalLiteral(d.StreamName) != "" && supplementalLiteral(stream.Name) == supplementalLiteral(d.StreamName) {
-						present = true
-						if !proposed[stream.Name] {
-							matchedName = false
-						}
-					}
-				}
-				if !present || !matchedName {
+				if len(byLiteral[key]) == 0 {
+					row.Unavailable = appendUniqueReviewString(row.Unavailable, d.StreamName)
+				} else if !allMatched(key) {
 					row.Missed = append(row.Missed, physical)
+					recheck[key] = true
 				}
+			case "denied":
+				supplementalDenies[d.StreamName] = true
 			}
 		}
 		primaryCoveredPhysical := map[string]bool{}
 		primaryCoveredNames := map[string]bool{}
+		scopedPrimary := []builder.MatchDecision{}
 		for _, d := range primary {
-			if d.ChannelID == c.ID {
-				primaryCoveredPhysical[d.StreamFingerprint] = true
-				primaryCoveredNames[supplementalLiteral(d.StreamName)] = true
+			// An unknown or other-connection record cannot contest a current
+			// placement or authorize replacing active history for this capture.
+			if d.ChannelID != c.ID || d.DispatcharrFingerprint != connection {
+				continue
+			}
+			scopedPrimary = append(scopedPrimary, d)
+			key := supplementalLiteral(d.StreamName)
+			primaryCoveredPhysical[d.StreamFingerprint] = true
+			primaryCoveredNames[key] = true
+			switch d.Decision {
+			case "confirmed":
+				confirmedNames[key] = true
+			case "denied":
+				deniedNames[key] = true
 			}
 		}
 		// Exact historical members consume slots first. Remaining slots may be
@@ -485,7 +528,7 @@ func compareSupplementalImpact(draft *builder.Draft, inventory []dispatcharr.Ide
 		for name, count := range selectedCounts {
 			replacementSlots[name] = count
 		}
-		for _, stream := range inventory {
+		for _, stream := range physicalInventory {
 			literal := supplementalLiteral(stream.Name)
 			if selectedFingerprints[literal+"\x00"+stream.Fingerprint] && replacementSlots[literal] > 0 {
 				replacementSlots[literal]--
@@ -493,7 +536,7 @@ func compareSupplementalImpact(draft *builder.Draft, inventory []dispatcharr.Ide
 				unmatchedCounts[literal]++
 			}
 		}
-		for _, stream := range inventory {
+		for _, stream := range physicalInventory {
 			physical := supplementalImpactPhysical{stream.Name, stream.AccountID, stream.ID}
 			literal := supplementalLiteral(stream.Name)
 			selectedMember := selectedFingerprints[literal+"\x00"+stream.Fingerprint] && selectedNames[literal]
@@ -509,41 +552,75 @@ func compareSupplementalImpact(draft *builder.Draft, inventory []dispatcharr.Ide
 			}
 			if proposed[stream.Name] {
 				row.Matched = append(row.Matched, physical)
-				coveredByPrimary := primaryCoveredPhysical[stream.Fingerprint] || primaryCoveredNames[supplementalLiteral(stream.Name)]
+				coveredByPrimary := primaryCoveredPhysical[stream.Fingerprint] || primaryCoveredNames[literal]
 				if !selectedMember && !coveredByPrimary && !baseline[stream.Name] {
 					row.Extra = append(row.Extra, physical)
 				}
 			}
 			if selectedNames[literal] && currentCounts[literal] > selectedCounts[literal] {
 				row.SameNameConflicts = appendUniqueReviewString(row.SameNameConflicts, stream.Name+" expands across unselected physical streams/accounts")
+				recheck[literal] = true
 			}
-			if selectedNames[literal] && deniedNames[literal] {
+			if confirmedNames[literal] && deniedNames[literal] {
 				row.SameNameConflicts = appendUniqueReviewString(row.SameNameConflicts, stream.Name+" has opposing saved outcomes; current schema cannot represent them")
+				recheck[literal] = true
 			}
 		}
 		for name := range baseline {
-			if !proposed[name] {
+			key := supplementalLiteral(name)
+			if !proposed[name] && !(deniedNames[key] && !confirmedNames[key] && !proposedLiterals[key]) {
 				row.ProtectedConflicts = append(row.ProtectedConflicts, "Previously matched name lost: "+name)
+				recheck[key] = true
 			}
 		}
-		for _, d := range primary {
-			if d.ChannelID != c.ID {
-				continue
+		for name := range supplementalDenies {
+			key := supplementalLiteral(name)
+			if proposedLiterals[key] && !confirmedNames[key] {
+				row.ProtectedConflicts = appendUniqueReviewString(row.ProtectedConflicts, "Saved supplemental denial still matches: "+name)
+				recheck[key] = true
 			}
-			if d.Decision == "confirmed" && !proposed[d.StreamName] {
-				row.ProtectedConflicts = appendUniqueReviewString(row.ProtectedConflicts, "Saved primary confirmation is missing: "+d.StreamName)
+		}
+		for _, d := range scopedPrimary {
+			key := supplementalLiteral(d.StreamName)
+			if d.Decision == "confirmed" {
+				if len(byLiteral[key]) == 0 {
+					row.Unavailable = appendUniqueReviewString(row.Unavailable, d.StreamName)
+				} else if !allMatched(key) {
+					row.ProtectedConflicts = appendUniqueReviewString(row.ProtectedConflicts, "Saved primary confirmation is missing: "+d.StreamName)
+					recheck[key] = true
+				}
 			}
-			if d.Decision == "denied" && proposed[d.StreamName] {
+			if d.Decision == "denied" && proposedLiterals[key] {
 				row.ProtectedConflicts = appendUniqueReviewString(row.ProtectedConflicts, "Saved primary denial still matches: "+d.StreamName)
+				recheck[key] = true
 			}
 		}
+		physicalRechecks := map[supplementalImpactPhysical]bool{}
+		for key := range recheck {
+			for _, stream := range byLiteral[key] {
+				p := supplementalImpactPhysical{stream.Name, stream.AccountID, stream.ID}
+				if !physicalRechecks[p] {
+					physicalRechecks[p] = true
+					row.Recheck = append(row.Recheck, p)
+				}
+			}
+		}
+		sort.Slice(row.Recheck, func(i, j int) bool {
+			a, b := row.Recheck[i], row.Recheck[j]
+			if a.Name != b.Name {
+				return a.Name < b.Name
+			}
+			if a.AccountID != b.AccountID {
+				return a.AccountID < b.AccountID
+			}
+			return a.StreamID < b.StreamID
+		})
+		sort.Strings(row.Unavailable)
 		sort.Strings(row.ProtectedConflicts)
 		sort.Strings(row.SameNameConflicts)
-		// Embedded aliases are shared by exported name in the unchanged consumer.
-		// Include collateral additions/losses and protected conflicts even on a
-		// sibling target that has no supplemental decision of its own. Its extras
-		// enter the existing explicit channel-scoped review path, never auto-Deny.
-		if len(saved) > 0 || len(row.Extra) > 0 || len(row.ProtectedConflicts) > 0 {
+		// Consumers share aliases between targets. Keep collateral findings
+		// even when this target has no saved supplemental decision of its own.
+		if row.NoMatch || len(saved) > 0 || len(row.Extra) > 0 || len(row.ProtectedConflicts) > 0 || len(row.Unavailable) > 0 || len(row.SameNameConflicts) > 0 {
 			rows = append(rows, row)
 		}
 	}
