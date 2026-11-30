@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"time"
 )
 
@@ -34,6 +33,9 @@ func (s *dispatcharrServer) deferImpactAfterUndo() {
 	s.impactMu.Lock()
 	defer s.impactMu.Unlock()
 	s.impactDirty++
+	if s.impactPhaseCancel != nil {
+		s.impactPhaseCancel()
+	}
 	s.impactLifecycle = "check-needed"
 	if s.impact != nil && s.impact.response.State == "running" && s.impact.cancel != nil {
 		s.impact.cancel()
@@ -60,6 +62,9 @@ func (s *dispatcharrServer) requestImpact(recovery, resumeAfterUndo bool) {
 	}
 	if !recovery && s.impactLifecycle != "check-needed" && s.impactRequestedKey == key {
 		return
+	}
+	if s.impactPhaseCancel != nil {
+		s.impactPhaseCancel()
 	}
 	s.impactRequestedKey = key
 	s.impactDirty++
@@ -135,6 +140,8 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 			continue
 		}
 		revision := s.impactDirty
+		phaseContext, phaseCancel := context.WithCancel(ctx)
+		s.impactPhaseCancel = phaseCancel
 		s.impactLifecycle = "preparing"
 		s.impactMu.Unlock()
 		for attempt := 0; attempt < 2; attempt++ {
@@ -146,7 +153,7 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 			// reserves refreshMu, so a slow draft cannot reject a user Refresh.
 
 			recorder := httptest.NewRecorder()
-			request := httptest.NewRequest(http.MethodPost, "/background-validation", nil).WithContext(ctx)
+			request := httptest.NewRequest(http.MethodPost, "/background-validation", nil).WithContext(s.withImpactGate(phaseContext, revision))
 			s.startSupplementalImpact(recorder, request, true)
 			var prepared supplementalImpactResponse
 			_ = json.Unmarshal(recorder.Body.Bytes(), &prepared)
@@ -192,6 +199,7 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 			case <-time.After(750 * time.Millisecond):
 			}
 		}
+		phaseCancel()
 	}
 }
 
@@ -199,9 +207,36 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 // review, fence saves/Undo/refresh, and leave validation dormant while any
 // actionable cards remain. An ordinary GET still cannot enqueue a check.
 func (s *dispatcharrServer) finalCheckQueueClear(ctx context.Context, revision uint64) bool {
+	// Reject deferred/superseded work before any projection, then serialize the
+	// fallback so the two phase gates can share a complete same-generation union.
+	s.impactMu.Lock()
+	blocked := s.impactDirty != revision || s.impactLifecycle == "check-needed" || s.impactRefreshes != 0 || ctx.Err() != nil
+	if s.impactDirty == revision && s.impactLifecycle != "check-needed" && s.impactRefreshes != 0 && ctx.Err() == nil {
+		s.impactLifecycle = "refresh-required"
+	}
+	s.impactMu.Unlock()
+	if blocked {
+		return false
+	}
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	generation := s.queueGeneration()
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/review?limit=1", nil).WithContext(ctx)
-	build, ok := s.buildReviewMode(w, r, false, true)
+	var response dispatcharrReviewResponse
+	ok := false
+	if evidence := s.queueEvidence; evidence != nil && evidence.generation == generation {
+		response, ok = evidence.response, true
+	} else {
+		r := httptest.NewRequest(http.MethodGet, "/review?limit=1", nil).WithContext(ctx)
+		build, built := s.buildReviewMode(w, r, false, true)
+		response, ok = build.response, built
+		if ok && generation == s.queueGeneration() {
+			s.queueEvidence = &reviewQueueEvidence{generation, queueEvidenceResponse(response)}
+		}
+	}
+	if generation != s.queueGeneration() {
+		return false
+	}
 	s.impactMu.Lock()
 	defer s.impactMu.Unlock()
 	if s.impactDirty != revision || s.impactLifecycle == "check-needed" || ctx.Err() != nil {
@@ -210,11 +245,12 @@ func (s *dispatcharrServer) finalCheckQueueClear(ctx context.Context, revision u
 	switch {
 	case !ok && w.Code != http.StatusConflict:
 		s.impactLifecycle = "failed"
-	case !ok || s.impactRefreshes != 0 || build.response.ReviewStatus != "current" || !build.response.Supplemental.Complete:
+	case !ok || s.impactRefreshes != 0 || response.ReviewStatus != "current" || !response.Supplemental.Complete:
 		s.impactLifecycle = "refresh-required"
-	case build.response.CandidateCount != 0:
+	case response.CandidateCount != 0:
 		s.impactLifecycle = "waiting-cards"
 	default:
+		s.impactGate = &impactQueueGate{revision: revision, generation: generation}
 		s.impactLifecycle = "preparing"
 		return true
 	}
@@ -240,15 +276,13 @@ func (w *reviewMutationResponse) Write(data []byte) (int, error) {
 }
 func (s *dispatcharrServer) observeReviewMutations(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet || r.Method == http.MethodHead ||
-			(r.Method == http.MethodDelete && r.URL.Path == "/api/lineuparr/dispatcharr/decision") ||
-			!strings.HasPrefix(r.URL.Path, "/api/") {
+		if !reviewMutationInvalidates(r.Method, r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
 		observed := &reviewMutationResponse{ResponseWriter: w}
 		next.ServeHTTP(observed, r)
-		if observed.status >= 200 && observed.status < 300 && r.Method != http.MethodGet && r.Method != http.MethodHead && strings.HasPrefix(r.URL.Path, "/api/") && !strings.Contains(r.URL.Path, "supplemental-impact") {
+		if observed.status >= 200 && observed.status < 300 {
 			s.signalImpact()
 		}
 	})

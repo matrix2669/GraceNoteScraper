@@ -66,6 +66,8 @@ type dispatcharrServer struct {
 	progress                dispatcharrMatchProgress
 	snapshot                dispatcharrMatchSnapshot
 	matcher                 func(context.Context, string, string, []dispatcharr.MatchChannel, []dispatcharr.Stream, map[string]dispatcharr.Decision) (dispatcharr.CandidateSet, string, error)
+
+	reviewQueueState
 }
 
 type dispatcharrMatchProgress struct {
@@ -292,9 +294,7 @@ func (s *dispatcharrServer) handleReview(w http.ResponseWriter, r *http.Request)
 	if strings.EqualFold(r.URL.Query().Get("refresh"), "true") {
 		s.signalImpact()
 	}
-	if r.URL.Query().Get("recoverValidation") == "true" && (s.impactResponse().State == "failed" || s.impactResponse().State == "cancelled" || s.impactResponse().State == "stale") {
-		s.recoverImpact()
-	}
+	// Cached browsing is observational. Explicit Final check uses its POST endpoint.
 	build.response.SupplementalImpact = s.impactResponse()
 	writeLineuparrJSON(w, http.StatusOK, build.response)
 }
@@ -473,7 +473,15 @@ func (s *dispatcharrServer) handleDecision(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *dispatcharrServer) buildReview(w http.ResponseWriter, r *http.Request, force bool) (dispatcharrReviewBuild, bool) {
-	return s.buildReviewMode(w, r, force, false)
+	if force {
+		return s.buildReviewMode(w, r, true, false)
+	}
+	generation := s.queueGeneration()
+	build, ok := s.buildReviewMode(w, r, false, false)
+	if ok && generation == s.queueGeneration() {
+		s.rememberQueueEvidence(generation, build.response)
+	}
+	return build, ok
 }
 
 // A final-check eligibility read uses the same full queue but never fetches
@@ -503,13 +511,13 @@ func (s *dispatcharrServer) buildReviewMode(w http.ResponseWriter, r *http.Reque
 	// part of the durable connection fingerprint. A save must not slip between
 	// capturing credentials and reserving the refresh operation.
 	if force {
-		s.beginImpactRefresh()
-		defer s.endImpactRefresh()
 		if !s.refreshMu.TryLock() {
 			http.Error(w, "A stream refresh or connection test is already running", http.StatusConflict)
 			return dispatcharrReviewBuild{}, false
 		}
 		defer s.refreshMu.Unlock()
+		s.beginImpactRefresh()
+		defer s.endImpactRefresh()
 		s.setMatchProgress("fetching", 0, 0)
 		defer s.setMatchProgress("idle", 0, 0)
 	}
@@ -713,6 +721,9 @@ func (s *dispatcharrServer) buildReviewMode(w http.ResponseWriter, r *http.Reque
 		channel := builderChannelIdentity(draft, c.ChannelID)
 		c.ChannelDisplayName = reviewDisplayName(channel)
 		c.ChannelCallSign = channel.CallSign
+	}
+	if s.queueProjection != nil {
+		s.queueProjection()
 	}
 	allGroups := dispatcharr.GroupCandidates(matches.All)
 	groups := attachDispatcharrAlternatives(allGroups, allGroups)

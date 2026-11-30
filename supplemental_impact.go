@@ -171,6 +171,10 @@ func (s *dispatcharrServer) handleSupplementalImpact(w http.ResponseWriter, r *h
 func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *http.Request, automatic bool) {
 	s.impactLaunchMu.Lock()
 	defer s.impactLaunchMu.Unlock()
+	if automatic && !s.impactGateCurrent(r.Context()) {
+		http.Error(w, "Empty review proof was superseded", 409)
+		return
+	}
 	s.impactMu.Lock()
 	refreshing := s.impactRefreshes > 0 || (automatic && s.impactLifecycle == "check-needed")
 	s.impactMu.Unlock()
@@ -256,7 +260,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	job := &supplementalImpactJob{inputs: inputs, snapshot: snapshotIdentity(snapshot), inventory: s.inventoryObservationToken(), state: state, connection: conn.Fingerprint(), exportNameToken: exportNameToken, reset: s.lineup.builder.ResetGeneration(), done: make(chan struct{})}
 	key := supplementalHash([]any{request, job.snapshot, job.inventory, state, job.exportNameToken, configurationToken(config), conn.Fingerprint(), inputs.policy, inputs.index, inputs.tmdb, inputs.choices, fmt.Sprintf("%p", inputs.guide), matcher.Revision, dispatcharr.ImpactProfile, dispatcharr.SupplementalRevision})
 	job.response = supplementalImpactResponse{ID: rand.Text(), Fingerprint: key, JSONHash: supplementalHash(json.RawMessage(proposed)), InventoryHash: snapshot.inventoryDigest, ConsumerRevision: matcher.Revision, Profile: dispatcharr.ImpactProfile, State: "running", Rows: []supplementalImpactRow{}, Message: "Checking prospective JSON against the same immutable successful inventory. Ordinary choices remain available."}
-	if !s.impactCurrent(job) {
+	if !s.impactCurrent(job) || (automatic && !s.impactGateCurrent(r.Context())) {
 		http.Error(w, "Review changed while preparing impact; retry after your batch", 409)
 		return
 	}
@@ -275,27 +279,50 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	if parent == nil {
 		parent = context.Background()
 	}
+	if automatic {
+		parent = r.Context()
+	}
 	s.impactMu.Unlock()
 	// A replacement may not overlap its predecessor's consumer process.
 	if previous != nil && previous.done != nil {
 		<-previous.done
 	}
-	if !s.impactCurrent(job) || parent.Err() != nil {
+	if !s.impactCurrent(job) || parent.Err() != nil || (automatic && !s.impactGateCurrent(r.Context())) {
 		http.Error(w, "Review changed while replacing validation", 409)
 		return
 	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
-	s.impactMu.Lock()
-	if automatic && (s.impactRefreshes > 0 || s.impactLifecycle == "check-needed") {
-		s.impactMu.Unlock()
+	// Install under the same complete input/state/snapshot fences used at result
+	// publication. A save in the gate-to-worker gap cannot lend its new inputs
+	// the prior generation's empty proof.
+	initialResponse := job.response
+	if s.beforeImpactInstall != nil {
+		s.beforeImpactInstall()
+	}
+	installed := s.saveWhileCurrent(conn, config, func() error {
+		return s.commitAdmittedDecision(reviewAdmission{inputs: inputs}, func() error {
+			return s.lineup.builder.WhileReviewState(state, func() error {
+				return s.whileAdmissionSnapshot(reviewAdmission{snapshot: job.snapshot, inventory: job.inventory}, func() error {
+					s.impactMu.Lock()
+					defer s.impactMu.Unlock()
+					if automatic {
+						gate, ok := r.Context().Value(impactQueueGateKey{}).(impactQueueGate)
+						if !ok || gate.revision != s.impactDirty || s.impactRefreshes > 0 || s.impactLifecycle == "check-needed" || r.Context().Err() != nil {
+							return builder.ErrStaleReview
+						}
+					}
+					job.cancel = cancel
+					s.impact = job
+					return nil
+				})
+			})
+		})
+	}, w)
+	if !installed {
 		cancel()
-		http.Error(w, "Primary refresh has priority", 409)
 		return
 	}
-	job.cancel = cancel
-	initialResponse := job.response
-	s.impact = job
-	s.impactMu.Unlock()
+
 	decisions := s.lineup.builder.SupplementalDecisions(config.Fingerprint())
 	primary := s.lineup.builder.MatchDecisions(config.Fingerprint())
 	run := s.impactRunner

@@ -27,8 +27,10 @@ func TestAutomaticImpactPreflightAndCapturedInputsNeverAcquireSources(t *testing
 	for _, kind := range []string{"missing", "warning", "source", "guide", "evidence", "inventory", "valid"} {
 		t.Run(kind, func(t *testing.T) {
 			s, review := supplementalServerFixture(t)
-			if w := supplementalRequest(t, s, "POST", "/decision", supplementalSaveBody(review, review.Supplemental.Candidates[0])); w.Code != 200 {
-				t.Fatal(w.Body.String())
+			for _, group := range review.Supplemental.Candidates {
+				if w := supplementalRequest(t, s, "POST", "/decision", supplementalSaveBody(review, group)); w.Code != 200 {
+					t.Fatal(w.Body.String())
+				}
 			}
 			cfg, _, _ := s.lineup.store.Get()
 			prior := s.lineup.builder.SupplementalDecisions(cfg.Fingerprint())
@@ -69,7 +71,10 @@ func TestAutomaticImpactPreflightAndCapturedInputsNeverAcquireSources(t *testing
 				return dispatcharr.ImpactResult{}, nil
 			}
 			w := httptest.NewRecorder()
-			s.startSupplementalImpact(w, httptest.NewRequest("POST", "/background-validation", nil), true)
+			if s.finalCheckQueueClear(context.Background(), 0) {
+				s.impactLifecycle = ""
+			}
+			s.startSupplementalImpact(w, httptest.NewRequest("POST", "/background-validation", nil).WithContext(s.withImpactGate(context.Background(), 0)), true)
 			if acquired.Load() != 0 {
 				t.Fatal("automatic preparation acquired optional source", acquired.Load())
 			}

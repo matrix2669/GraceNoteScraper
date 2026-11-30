@@ -19,11 +19,12 @@ function fixture() {
     matchReviewLimit:100, matchReviewRequest:0, decisionRevision:0, dispatchReviewEpoch:0,
     dispatchBusyRequest:0, workflowRemote:{dispatchConfig:{configured:true}}, workflowProgress:{},
     dispatchConnectionError:false, document:{getElementById(){return {}}, querySelector(){return {}}},
-    matchReview:null, reviewOrder:new Map(), reviews:[], receipts:[], renders:[], workflowRenders:0,
+    paths:[], matchReview:null, reviewOrder:new Map(), reviews:[], receipts:[], renders:[], workflowRenders:0,
     showMessage(){}, setDispatchControls(){},
     renderMatchReview(){c.renders.push(c.matchReview)},
     renderGuidedWorkflow(){c.workflowRenders++},
     api:path => new Promise(resolve => {
+      c.paths.push(path);
       if (path.includes('/review?')) c.reviews.push(resolve);
       else c.receipts.push(resolve);
     })
@@ -96,6 +97,16 @@ function assertCurrent(c, expected) {
     const expected = currentState(c, false);
     c.reviews[1](view(0)); await old;
     assertCurrent(c, expected);
+  }
+  for (const force of [false,true]) {
+    const c=fixture();c.startMatchProgress=()=>()=>{};
+    const call=c.loadMatchReview(force,false,100,true);
+    assert.equal(c.paths[0].includes('refresh=true'),force);
+    assert.equal(c.paths[0].includes('recoverValidation'),false);
+    c.reviews[0](view(0));await tick();c.receipts[0](receipt('not-saved'));await tick();
+    assert.equal(c.paths.filter(p=>p.includes('/review?')).length,2);
+    assert.doesNotMatch(c.paths.at(-1),/refresh=|recoverValidation/);
+    c.reviews[1](view(1));await call;
   }
   console.log('Receipt races: overlapping noninteractive loads, all three post-await fences, both reconciliation outcomes, stale follow-up GETs and actual Step6 completion passed (18 schedules)');
 })().catch(error => {console.error(error); process.exitCode = 1});
