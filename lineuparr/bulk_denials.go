@@ -12,6 +12,7 @@ var ErrStaleReview = errors.New("review changed; preview affiliate exclusions ag
 
 func (s *StateStore) reviewTokenLocked() string {
 	state := s.state
+	state.ReplacedReviewChoices = nil
 	state.CustomNames = nil
 	state.CustomNameSourceFingerprint = ""
 	return stateToken(state)

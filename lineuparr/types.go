@@ -279,6 +279,7 @@ type MatchDecision struct {
 }
 
 type State struct {
+	ReplacedReviewChoices []ReplacedReviewChoice          `json:"replacedReviewChoices,omitempty"`
 	PlacementCollisions   map[string]map[string]bool      `json:"placementCollisions,omitempty"`
 	SupplementalDecisions map[string]SupplementalDecision `json:"supplementalDecisions,omitempty"`
 	ResetGeneration       uint64                          `json:"resetGeneration,omitempty"`

@@ -11,6 +11,7 @@ import (
 // Confirm can expose a suppressed base alias; Channels therefore stays in it.
 func (s *StateStore) reviewInputTokenLocked() string {
 	state := s.state
+	state.ReplacedReviewChoices = nil
 	state.SourceFingerprint = ""
 	state.MatchDecisions = nil
 	state.CustomNames = nil

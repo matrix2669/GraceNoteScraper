@@ -277,6 +277,7 @@ func (s *dispatcharrServer) buildSupplementalReview(draft *builder.Draft, config
 		rows = append(rows, d)
 	}
 	groups := supplementalGroups(rows, false)
+	groups = s.appendConflictGroups(groups, draft, snapshot, config.Fingerprint())
 	for i := range groups {
 		g := &groups[i]
 		c := current[g.ChannelID]
@@ -286,7 +287,9 @@ func (s *dispatcharrServer) buildSupplementalReview(draft *builder.Draft, config
 		}
 	}
 	response.CandidateCount = len(groups)
-	response.CandidateStreamCount = len(rows)
+	for _, group := range groups {
+		response.CandidateStreamCount += group.StreamCount
+	}
 	response.Candidates = groups
 	if len(groups) > limit {
 		response.Candidates = groups[:limit]
@@ -399,9 +402,25 @@ func (s *dispatcharrServer) handleSupplementalDecision(w http.ResponseWriter, r 
 		rows[i].Decision = choice
 		rows[i].OperationID = operation
 	}
+	proofToken, exportNameToken := "", ""
+	if fingerprint := conflictEvidence(rows[0]); fingerprint != "" && op.State == "offered" {
+		for _, row := range rows {
+			if conflictEvidence(row) != fingerprint {
+				http.Error(w, "Supplemental proposal is no longer current; reload review", 409)
+				return
+			}
+		}
+		var admitted bool
+		proofToken, exportNameToken, admitted = s.conflictReviewState(fingerprint)
+		if !admitted {
+			http.Error(w, "Supplemental proposal is no longer current; reload review", 409)
+			return
+		}
+	}
+	var removed []string
 	if !s.saveWhileCurrent(connection, config, func() error {
 		return s.commitAdmittedDecision(a.common, func() error {
-			return s.lineup.builder.SaveSupplementalDecisions(config.Fingerprint(), a.common.inputs.choices, rows, op.State == "saved", func(write func() error) error {
+			guard := func(write func() error) error {
 				// Match review publication's lock order: builder, review, inventory.
 				// Publish the receipt only after a successful write, while the builder
 				// lock still prevents a GET from observing a durable choice with an
@@ -430,11 +449,18 @@ func (s *dispatcharrServer) handleSupplementalDecision(w http.ResponseWriter, r 
 				}
 				s.operations[operation] = current
 				return nil
-			})
+			}
+			if proofToken != "" {
+				var err error
+				removed, err = s.lineup.builder.ReplaceConflictingStreamChoices(config.Fingerprint(), a.common.inputs.choices, proofToken, exportNameToken, rows, guard)
+				return err
+			}
+			return s.lineup.builder.SaveSupplementalDecisions(config.Fingerprint(), a.common.inputs.choices, rows, op.State == "saved", guard)
 		})
 	}, w) {
 		return
 	}
+	s.retireReplacedOperations(removed, operation)
 	s.signalImpact()
 	writeLineuparrJSON(w, 200, map[string]bool{"saved": true})
 }

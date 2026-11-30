@@ -185,6 +185,18 @@ const code=part('    async function loadMatchReview(', '    async function clear
  await page.evaluate(()=>setImpact({state:'complete',rows:[]}));
  assert.equal(await findings.isVisible(),false);
  assert.equal(await findings.getAttribute('open'),null);
+ // No-match and absent historical streams are coverage, not an incomplete
+ // review, and real conflicts stay in the action queue.
+ await page.evaluate(()=>{reset([],0,'complete');setImpact({state:'complete',rows:[
+  {channelNumber:'528',channelName:'IN2TV',noMatch:true,unavailable:['528 IN2 TV HD']},
+  {channelNumber:'570',channelName:'ESPN',unavailable:['570 ESPN HD']}
+ ]})});
+ assert.equal(await step(),true);
+ assert.equal(await page.locator('#supplemental-impact-findings').isVisible(),false);
+ const coverage=page.locator('#supplemental-impact-coverage');
+ assert.equal(await coverage.locator('summary').textContent(),'Coverage warnings (2)');
+ await coverage.locator('summary').click();
+ assert.match(await coverage.innerText(),/528 IN2TV: No matched stream/);
  // Replacement sources/reset and old load finally cannot mutate a newer presentation.
  for(const change of ['source','reset']){await page.evaluate(()=>reset());await startWorkflow();const discovered=await page.evaluate(()=>review([candidate('obsolete-workflow')],1,'complete'));await respond('review',discovered);await take('review');await page.evaluate(change=>{window.heldRefill=requests.splice(requests.findIndex(r=>r.path.includes('/dispatcharr/review')),1)[0];if(change==='source'){draft={...draft,sourceFingerprint:'B'};fixture.retirePublicationView();fixture.invalidateDispatchReview();draft={...draft,sourceFingerprint:'A'};fixture.retirePublicationView()}else {draft.resetGeneration++;fixture.retirePublicationView()}fixture.invalidateDispatchReview();dispatchBusy=false;matchReview=review();setImpact({state:'running',rows:[]});window.newWorkflowToken=fixture.beginReviewProgress('results')},change);await page.evaluate(()=>heldRefill.resolve(review([candidate('obsolete-workflow')],1,'complete')));await page.evaluate(()=>workflowCall);await checkBar('Loading review results…');assert.equal(await page.locator('#match-list>.match-card').count(),0);assert.equal(await page.evaluate(()=>fixture.ownsReviewProgress(newWorkflowToken)),true);await page.evaluate(()=>fixture.invalidateDispatchReview())}
  // A real local choice while the workflow review is held keeps optimistic/save ownership.

@@ -31,6 +31,9 @@ type supplementalImpactRow struct {
 	Missed             []supplementalImpactPhysical `json:"missed"`
 	ProtectedConflicts []string                     `json:"protectedConflicts"`
 	SameNameConflicts  []string                     `json:"sameNameConflicts"`
+	Unavailable        []string                     `json:"unavailable,omitempty"`
+	NoMatch            bool                         `json:"noMatch,omitempty"`
+	Recheck            []supplementalImpactPhysical `json:"recheck,omitempty"`
 }
 type supplementalImpactResponse struct {
 	FindingsStale    bool                    `json:"findingsStale,omitempty"`
@@ -49,16 +52,16 @@ type supplementalImpactResponse struct {
 	Message          string                  `json:"message"`
 }
 type supplementalImpactJob struct {
-	response                               supplementalImpactResponse
-	inputs                                 reviewInputsRevision
-	snapshot, inventory, state, connection string
-	cancel                                 context.CancelFunc
-	done                                   chan struct{}
-	reset                                  uint64
+	response                                                supplementalImpactResponse
+	inputs                                                  reviewInputsRevision
+	snapshot, inventory, state, connection, exportNameToken string
+	cancel                                                  context.CancelFunc
+	done                                                    chan struct{}
+	reset                                                   uint64
 }
 
 func (s *dispatcharrServer) impactCurrent(job *supplementalImpactJob) bool {
-	if job == nil || job.reset != s.lineup.builder.ResetGeneration() || job.inputs != s.lineup.reviewInputsRevision() || job.state != s.lineup.builder.ReviewStateToken() || job.inventory != s.inventoryObservationToken() {
+	if job == nil || job.reset != s.lineup.builder.ResetGeneration() || job.inputs != s.lineup.reviewInputsRevision() || job.state != s.lineup.builder.ReviewStateToken() || job.inventory != s.inventoryObservationToken() || (job.exportNameToken != "" && job.exportNameToken != s.lineup.builder.ExportNameToken()) {
 		return false
 	}
 	conn, connected := s.config.Get()
@@ -160,6 +163,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	}
 	inputs := s.lineup.reviewInputsRevision()
 	state := s.lineup.builder.ReviewStateToken()
+	exportNameToken := s.lineup.builder.ExportNameToken()
 	config, configured, _ := s.lineup.store.Get()
 	conn, connected := s.config.Get()
 	s.reviewMu.RLock()
@@ -183,6 +187,12 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 		draft, config, _, ok = s.lineup.buildDraft(w, r)
 	}
 	if !ok {
+		return
+	}
+	// Validate the exact outgoing names and aliases, not only the internal
+	// names used by the 70% review snapshot.
+	if err := s.lineup.builder.ProjectCustomNames(draft, config.Fingerprint()); err != nil || exportNameToken != s.lineup.builder.ExportNameToken() {
+		http.Error(w, "Export names changed while preparing validation; reload review", http.StatusConflict)
 		return
 	}
 	channels, _ := dispatcharrSnapshotChannels(draft)
@@ -214,7 +224,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 		c.Aliases = remove(c.Aliases, c.SupplementalAliases)
 		c.ExcludedAliases = remove(c.ExcludedAliases, c.SupplementalExcludedAliases)
 	}
-	proposedExport, beforeExport := builder.ExportFromDraft(draft), builder.ExportFromDraft(&baseline)
+	proposedExport, beforeExport := builder.ExportCustomizedDraft(draft), builder.ExportCustomizedDraft(&baseline)
 	// Capture serialization date once, outside the key's scheduling identity.
 	proposedExport.Date = snapshot.fetchedAt.UTC().Format("2006-01-02")
 	beforeExport.Date = proposedExport.Date
@@ -228,7 +238,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 			missingGroups = true
 		}
 	}
-	job := &supplementalImpactJob{inputs: inputs, snapshot: snapshotIdentity(snapshot), inventory: s.inventoryObservationToken(), state: state, connection: conn.Fingerprint(), reset: s.lineup.builder.ResetGeneration(), done: make(chan struct{})}
+	job := &supplementalImpactJob{inputs: inputs, snapshot: snapshotIdentity(snapshot), inventory: s.inventoryObservationToken(), state: state, connection: conn.Fingerprint(), exportNameToken: exportNameToken, reset: s.lineup.builder.ResetGeneration(), done: make(chan struct{})}
 	key := supplementalHash([]any{request, job.snapshot, job.inventory, state, configurationToken(config), conn.Fingerprint(), inputs.policy, inputs.index, inputs.tmdb, inputs.choices, fmt.Sprintf("%p", inputs.guide), matcher.Revision, dispatcharr.ImpactProfile, dispatcharr.SupplementalRevision})
 	job.response = supplementalImpactResponse{ID: rand.Text(), Fingerprint: key, JSONHash: supplementalHash(json.RawMessage(proposed)), InventoryHash: snapshot.inventoryDigest, ConsumerRevision: matcher.Revision, Profile: dispatcharr.ImpactProfile, State: "running", Rows: []supplementalImpactRow{}, Message: "Checking prospective JSON against the same immutable successful inventory. Ordinary choices remain available."}
 	if !s.impactCurrent(job) {
@@ -310,7 +320,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 		current := s.impactCurrent(job)
 		rows := []supplementalImpactRow{}
 		if err == nil {
-			rows = compareSupplementalImpact(draft, snapshot.identityStreams, decisions, primary, result, conn.Fingerprint())
+			rows = compareSupplementalImpactExports(draft, snapshot.identityStreams, decisions, primary, result, conn.Fingerprint(), beforeExport, proposedExport)
 		}
 		publish := func() error {
 			s.impactMu.Lock()
@@ -402,17 +412,22 @@ func (s *dispatcharrServer) buildCapturedImpactDraft(w http.ResponseWriter, r *h
 }
 
 func compareSupplementalImpact(draft *builder.Draft, inventory []dispatcharr.IdentityStream, decisions map[string]builder.SupplementalDecision, primary map[string]builder.MatchDecision, result dispatcharr.ImpactResult, connection string) []supplementalImpactRow {
+	exported := builder.ExportCustomizedDraft(draft)
+	return compareSupplementalImpactExports(draft, inventory, decisions, primary, result, connection, exported, exported)
+}
+
+func compareSupplementalImpactExports(draft *builder.Draft, inventory []dispatcharr.IdentityStream, decisions map[string]builder.SupplementalDecision, primary map[string]builder.MatchDecision, result dispatcharr.ImpactResult, connection string, beforeExport, afterExport builder.ExportFile) []supplementalImpactRow {
 	// The export's stable per-category ordering retains target IDs internally.
 	// Names and serialized numbers are not unique identifiers (005.10 and 5.1
 	// serialize alike); never join or overwrite results using those display fields.
-	exported := builder.ExportFromDraft(draft)
 	before, after := map[string]map[string]bool{}, map[string]map[string]bool{}
 	for _, phase := range []struct {
-		rows []dispatcharr.ImpactMatch
-		dest map[string]map[string]bool
-	}{{result.Baseline, before}, {result.Proposed, after}} {
+		rows     []dispatcharr.ImpactMatch
+		dest     map[string]map[string]bool
+		exported builder.ExportFile
+	}{{result.Baseline, before, beforeExport}, {result.Proposed, after, afterExport}} {
 		for _, r := range phase.rows {
-			entries := exported.Categories[r.Category]
+			entries := phase.exported.Categories[r.Category]
 			if r.EntryIndex < 0 || r.EntryIndex >= len(entries) {
 				continue
 			}

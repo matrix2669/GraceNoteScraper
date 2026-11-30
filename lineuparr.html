@@ -672,6 +672,11 @@
           <p class="privacy-note">These findings describe possible matching effects. The check does not change saved confirmations.</p>
           <div id="supplemental-impact-results"></div>
         </details>
+        <details id="supplemental-impact-coverage" hidden>
+          <summary id="supplemental-coverage-summary">Coverage warnings</summary>
+          <p class="privacy-note">Missing or unmatched streams do not require Confirm or Deny.</p>
+          <div id="supplemental-coverage-results"></div>
+        </details>
         <details id="decision-history">
           <summary>Reviewed matches</summary>
           <div class="decision-list" id="decision-list"></div>
@@ -1719,18 +1724,36 @@
       const report=document.getElementById('supplemental-impact-findings');
       const summary=document.getElementById('supplemental-impact-summary');
       const container=document.getElementById('supplemental-impact-results');container.replaceChildren();
-      let findings=0;
+      const coverageReport=document.getElementById('supplemental-impact-coverage');
+      const coverageSummary=document.getElementById('supplemental-coverage-summary');
+      const coverageResults=document.getElementById('supplemental-coverage-results');
+      coverageResults?.replaceChildren();
+      let findings=0, coverageCount=0;
       for (const row of result.rows || []) {
         const problems = [];
         for (const [label, values] of [['Missing match',row.missed],['Saved confirmation conflict',row.protectedConflicts],['Same-name conflict',row.sameNameConflicts]]) {
           for (const value of values || []) problems.push(`${label}: “${typeof value === 'string' ? value : value.name}”`);
         }
+        const coverage = [];
+        if (row.noMatch) coverage.push('No matched stream');
+        if (row.unavailable?.length) coverage.push(`Unavailable in this inventory (${row.unavailable.join('; ')})`);
         if (problems.length) {
           const text=document.createElement('p');
           text.textContent=`${row.channelNumber} ${row.channelName}: ${problems.join('; ')}.`;
           container.append(text);
           findings++;
         }
+        if (coverage.length && coverageResults) {
+          const text=document.createElement('p');
+          text.textContent=`${row.channelNumber} ${row.channelName}: ${coverage.join('; ')}.`;
+          coverageResults.append(text);
+          coverageCount++;
+        }
+      }
+      if (coverageReport && coverageSummary) {
+        coverageReport.hidden = !coverageCount;
+        if (!coverageCount) coverageReport.open = false;
+        coverageSummary.textContent = `${result.findingsStale ? 'Previous coverage warnings' : 'Coverage warnings'} (${coverageCount})`;
       }
       if (report && summary) {
         report.hidden = findings === 0;
@@ -2072,6 +2095,9 @@
       if (!candidate.origin) channelMeta.append(tier, score);
       channel.append(channelName, channelMeta);
       appendMatchAttribution(channel, candidate);
+      if (candidate.origin && candidate.needsReview && candidate.reviewWarning) {
+        const warning = document.createElement('p'); warning.className = 'warning'; warning.textContent = candidate.reviewWarning; channel.append(warning);
+      }
       const buttons = document.createElement('div'); buttons.className = 'match-buttons';
       const confirmButton = document.createElement('button'); confirmButton.type = 'button'; confirmButton.className = 'confirm-button'; confirmButton.textContent = 'Confirm';
       confirmButton.addEventListener('click', () => decideMatch(candidate.key, 'confirmed'));
