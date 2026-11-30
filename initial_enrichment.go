@@ -99,6 +99,12 @@ func rewriteGuideImageURLs(g *guide.TVGuide, baseURL string) {
 		return proxy + url.QueryEscape(value)
 	}
 	for i := range g.Channels {
+		if station, ok := any(g.Channels[i]).(interface{ DirectStationLogo() string }); ok {
+			if direct := station.DirectStationLogo(); direct != "" {
+				g.Channels[i].IconURL = direct
+				continue
+			}
+		}
 		g.Channels[i].IconURL = rewrite(g.Channels[i].IconURL)
 	}
 	for i := range g.Programs {
