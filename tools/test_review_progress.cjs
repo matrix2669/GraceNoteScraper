@@ -174,6 +174,17 @@ const code=part('    async function loadMatchReview(', '    async function clear
  assert.equal(await final.isVisible(),false);
  await page.evaluate(()=>{reset([],1,'check-needed')});
  assert.equal(await final.isVisible(),false,'off-page cards are not a zero queue');
+ // A rejected workflow proof permits Final check through the real control.
+ await page.evaluate(()=>reset([],0,'stale'));
+ assert.equal(await final.isVisible(),true);
+ assert.equal(await step(),false);
+ await final.click();
+ await take('impact');
+ assert.equal(await page.evaluate(()=>requests.filter(r=>r.path.endsWith('/supplemental-impact')&&r.options?.method==='POST').length),1);
+ assert.equal(await page.evaluate(()=>requests.some(r=>r.path.includes('/dispatcharr/review'))),false);
+ await respond('impact',{state:'queued',rows:[]});
+ await final.waitFor({state:'hidden'});
+ await page.evaluate(()=>stopTimers());
  await page.evaluate(()=>{reset([],0,'refresh-required')});
  assert.equal(await final.isVisible(),false);
  await page.evaluate(()=>stopTimers());

@@ -155,7 +155,17 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 
 			recorder := httptest.NewRecorder()
 			request := httptest.NewRequest(http.MethodPost, "/background-validation", nil).WithContext(s.withImpactGate(phaseContext, revision))
-			s.startSupplementalImpact(recorder, request, true)
+			requiresRefresh := s.startSupplementalImpact(recorder, request, true)
+			state := ""
+			if recorder.Code >= 400 {
+				state = "failed"
+				if recorder.Code == http.StatusConflict {
+					state = "stale"
+					if requiresRefresh || !s.currentImpactCaptureAvailable() {
+						state = "refresh-required"
+					}
+				}
+			}
 			var prepared supplementalImpactResponse
 			_ = json.Unmarshal(recorder.Body.Bytes(), &prepared)
 			s.impactMu.Lock()
@@ -165,12 +175,9 @@ func (s *dispatcharrServer) coordinateImpact(ctx context.Context, signal <-chan 
 				break
 			}
 			s.impactLifecycle = ""
-			if recorder.Code >= 400 {
-				state := "failed"
-				if recorder.Code == 409 {
-					state = "refresh-required"
-				}
-				job = &supplementalImpactJob{response: supplementalImpactResponse{State: state, Message: "Validation could not prepare the current review. Reload review to retry, or Refresh streams when inputs changed. Generation remains available."}}
+			if state != "" {
+				s.impactLifecycle = state
+				job = &supplementalImpactJob{response: supplementalImpactResponse{State: state}}
 				s.impact = job
 			} else if prepared.State == "idle" {
 				s.impact = &supplementalImpactJob{response: prepared}

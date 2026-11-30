@@ -14,13 +14,14 @@ import (
 type reviewQueueState struct {
 	queueMu                sync.Mutex
 	queueEvidence          *reviewQueueEvidence
-	queueProjection        func()             // actual full union projection instrumentation
-	beforeImpactInstall    func()             // deterministic gate-to-install fixture seam
-	impactGate             *impactQueueGate   // guarded by impactMu
-	impactPhaseCancel      context.CancelFunc // guarded by impactMu
-	impactPhaseContext     context.Context    // guarded by impactMu
-	canonicalHandoff       *impactQueueGate   // guarded by impactMu
-	beforeCanonicalPublish func()             // deterministic publication fixture seam
+	queueProjection        func()                   // actual full union projection instrumentation
+	beforeImpactPublish    func(context.CancelFunc) // deterministic completion fixture seam
+	beforeImpactInstall    func()                   // deterministic gate-to-install fixture seam
+	impactGate             *impactQueueGate         // guarded by impactMu
+	impactPhaseCancel      context.CancelFunc       // guarded by impactMu
+	impactPhaseContext     context.Context          // guarded by impactMu
+	canonicalHandoff       *impactQueueGate         // guarded by impactMu
+	beforeCanonicalPublish func()                   // deterministic publication fixture seam
 }
 
 // Evidence comes only from a successful full primary/supplemental union. The
@@ -152,7 +153,7 @@ func (s *dispatcharrServer) impactGateScheduledLocked(gate impactQueueGate) bool
 // While holding the existing configuration, evidence, builder and review
 // locks, recheck every mutable part of the original queue generation. The
 // callback only installs prepared results while those locks remain held.
-func (s *dispatcharrServer) whileImpactGate(ctx context.Context, action func()) bool {
+func (s *dispatcharrServer) whileImpactGate(ctx context.Context, action func() error) bool {
 	gate, ok := ctx.Value(impactQueueGateKey{}).(impactQueueGate)
 	if !ok || ctx.Err() != nil {
 		return false
@@ -178,8 +179,7 @@ func (s *dispatcharrServer) whileImpactGate(ctx context.Context, action func()) 
 					generation.impact != s.queueImpactLocked() {
 					return builder.ErrStaleReview
 				}
-				action()
-				return nil
+				return action()
 			})
 		})
 	}, httptest.NewRecorder())
@@ -205,12 +205,13 @@ func (s *dispatcharrServer) canonicalQueueLease(parent context.Context, revision
 		if s.cache.beforeCanonicalPublish != nil {
 			s.cache.beforeCanonicalPublish()
 		}
-		return s.whileImpactGate(runCtx, func() {
+		return s.whileImpactGate(runCtx, func() error {
 			install()
 			// Only this worker's publication may replace its snapshot and
 			// canonical proof in the generation passed to the second gate.
 			successor.generation.snapshot = snapshotIdentity(s.snapshot)
 			successor.generation.canonical = s.currentCanonicalQueueProofLocked()
+			return nil
 		})
 	}
 	handoff := func(ready bool) (retained bool) {

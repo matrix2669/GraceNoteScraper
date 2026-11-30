@@ -170,20 +170,21 @@ func (s *dispatcharrServer) handleSupplementalImpact(w http.ResponseWriter, r *h
 }
 
 // Both automatic validation and explicit API recovery share this exact consumer
-// preparation. Ordinary reads never call it.
-func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *http.Request, automatic bool) {
+// preparation. Ordinary reads never call it. The return value differentiates
+// an incompatible captured snapshot from a conflict in the prepared proof.
+func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *http.Request, automatic bool) (requiresRefresh bool) {
 	s.impactLaunchMu.Lock()
 	defer s.impactLaunchMu.Unlock()
 	if automatic && !s.impactGateCurrent(r.Context()) {
 		http.Error(w, "Empty review proof was superseded", 409)
-		return
+		return false
 	}
 	s.impactMu.Lock()
 	refreshing := s.impactRefreshes > 0 || (automatic && s.impactLifecycle == "check-needed")
 	s.impactMu.Unlock()
 	if refreshing {
 		http.Error(w, "Primary refresh has priority", 409)
-		return
+		return false
 	}
 	inputs := s.lineup.reviewInputsRevision()
 	state := s.lineup.builder.ReviewStateToken()
@@ -200,25 +201,25 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 		// never enters the ordinary builder's optional-source acquisition path.
 		if !configured || !connected || !s.automaticImpactSnapshotCurrent(snapshot, inputs, config, conn) || snapshot.reviewSources == nil || snapshot.reviewInputs == nil {
 			http.Error(w, "Refresh streams before validating saved names against current captured inputs", 409)
-			return
+			return true
 		}
 		draft, ok = s.buildCapturedImpactDraft(w, r, snapshot, config, inputs, state)
 	} else {
 		draft, config, _, ok = s.lineup.buildDraft(w, r)
 	}
 	if !ok {
-		return
+		return false
 	}
 	// Validate the exact outgoing names and aliases, not only the internal
 	// names used by the 70% review snapshot.
 	if err := s.lineup.builder.ProjectCustomNames(draft, config.Fingerprint()); err != nil || exportNameToken != s.lineup.builder.ExportNameToken() {
 		http.Error(w, "Export names changed while preparing validation; reload review", http.StatusConflict)
-		return
+		return false
 	}
 	channels, _ := dispatcharrSnapshotChannels(draft)
 	if !connected || !s.automaticImpactSnapshotCurrent(snapshot, inputs, config, conn) || !dispatcharrInputsSubset(channels, snapshot.channels) {
 		http.Error(w, "Refresh streams before validating saved names against a current successful inventory", 409)
-		return
+		return true
 	}
 
 	// Actual JSON serialization is the consumer boundary. Remove only additions
@@ -265,14 +266,14 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	job.response = supplementalImpactResponse{ID: rand.Text(), Fingerprint: key, JSONHash: supplementalHash(json.RawMessage(proposed)), InventoryHash: snapshot.inventoryDigest, ConsumerRevision: matcher.Revision, Profile: dispatcharr.ImpactProfile, State: "running", Rows: []supplementalImpactRow{}, Message: "Checking prospective JSON against the same immutable successful inventory. Ordinary choices remain available."}
 	if !s.impactCurrent(job) || (automatic && !s.impactGateCurrent(r.Context())) {
 		http.Error(w, "Review changed while preparing impact; retry after your batch", 409)
-		return
+		return false
 	}
 	s.impactMu.Lock()
 	if old := s.impact; old != nil && old.response.Fingerprint == key && (old.response.State == "running" || old.response.State == "complete") {
 		response := old.response
 		s.impactMu.Unlock()
 		writeLineuparrJSON(w, 200, response)
-		return
+		return false
 	}
 	previous := s.impact
 	if previous != nil && previous.response.State == "running" {
@@ -292,7 +293,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	}
 	if !s.impactCurrent(job) || parent.Err() != nil || (automatic && !s.impactGateCurrent(r.Context())) {
 		http.Error(w, "Review changed while replacing validation", 409)
-		return
+		return false
 	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 	// Install under the same complete input/state/snapshot fences used at result
@@ -302,9 +303,10 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	if s.cache.beforeImpactInstall != nil {
 		s.cache.beforeImpactInstall()
 	}
-	install := func() {
+	install := func() error {
 		job.cancel = cancel
 		s.impact = job
+		return nil
 	}
 	var installed bool
 	if automatic {
@@ -323,8 +325,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 					return s.whileAdmissionSnapshot(reviewAdmission{snapshot: job.snapshot, inventory: job.inventory}, func() error {
 						s.impactMu.Lock()
 						defer s.impactMu.Unlock()
-						install()
-						return nil
+						return install()
 					})
 				})
 			})
@@ -332,7 +333,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 	}
 	if !installed {
 		cancel()
-		return
+		return false
 	}
 
 	decisions := s.lineup.builder.SupplementalDecisions(config.Fingerprint())
@@ -385,7 +386,10 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 		}
 		publish := func() error {
 			if s.impact != job || job.response.State != "running" {
-				return nil
+				return builder.ErrStaleReview
+			}
+			if s.cache.beforeImpactPublish != nil {
+				s.cache.beforeImpactPublish(cancel)
 			}
 			if ctx.Err() != nil {
 				return builder.ErrStaleReview
@@ -407,7 +411,7 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 		}
 		published := false
 		if err == nil && current && automatic {
-			published = s.whileImpactGate(ctx, func() { _ = publish() })
+			published = s.whileImpactGate(ctx, publish)
 		} else if err == nil && current {
 			// Same configuration → evidence/guide → builder → review/inventory →
 			// impact ordering as durable saves. No stale callback can publish a
@@ -433,18 +437,32 @@ func (s *dispatcharrServer) startSupplementalImpact(w http.ResponseWriter, r *ht
 			return
 		}
 		job.response.State = "stale"
-		job.response.Message = "Inputs changed during validation; result discarded. Reload review to recover, or Refresh streams when the inventory changed."
-		if current && err != nil {
+		job.response.Message = "Inputs changed during validation. Review remaining cards, or run Final check when none remain."
+		if current && ctx.Err() != nil {
+			job.response.State = "cancelled"
+			job.response.Message = "Validation was cancelled before it could publish. Run Final check to retry."
+		} else if current && err != nil {
 			job.response.State = "failed"
-			if ctx.Err() != nil {
-				job.response.State = "cancelled"
-			}
-			job.response.Message = "Validation did not complete: " + err.Error() + ". Reload review to retry. Saved choices and generation remain available."
+			job.response.Message = "Validation did not complete: " + err.Error() + ". Run Final check to retry. Saved choices and generation remain available."
 		}
 
 	}()
 	writeLineuparrJSON(w, 202, initialResponse)
+	return false
 }
+
+// This cheap check distinguishes a stale proof from an unavailable capture
+// without projecting review cards or running either matcher.
+func (s *dispatcharrServer) currentImpactCaptureAvailable() bool {
+	inputs := s.lineup.reviewInputsRevision()
+	conn, connected := s.config.Get()
+	s.reviewMu.RLock()
+	snapshot := s.snapshot
+	s.reviewMu.RUnlock()
+	return connected && snapshot.reviewSources != nil && snapshot.reviewInputs != nil &&
+		s.automaticImpactSnapshotCurrent(snapshot, inputs, inputs.config, conn)
+}
+
 func (s *dispatcharrServer) automaticImpactSnapshotCurrent(snapshot dispatcharrMatchSnapshot, inputs reviewInputsRevision, config appconfig.Config, conn dispatcharr.Config) bool {
 	return inputs.config == config && supplementalEvidenceCurrent(snapshot, inputs) && snapshot.warning == "" && !snapshot.fetchedAt.IsZero() && snapshot.dispatcharrFingerprint == conn.Fingerprint() && snapshot.lineupFingerprint == config.Fingerprint() && snapshot.guide == s.lineup.state.GetForSource(config.Fingerprint()) && !s.inventoryDrift(snapshot)
 }
